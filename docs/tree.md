@@ -1,6 +1,6 @@
 # ensembl-mcp-server - Directory Structure
 
-Generated on: 2026-11-15 02:25:45
+Generated on: 2026-12-13 20:57:26
 
 ```text
 ensembl-mcp-server/
@@ -175,6 +175,8 @@ ensembl-mcp-server/
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
+│   ├── config/
+│   │   └── server-config.test.ts
 │   ├── contract/
 │   │   ├── markdown-parity.test.ts
 │   │   └── tool-wire-contract.test.ts
@@ -227,6 +229,7 @@ ensembl-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

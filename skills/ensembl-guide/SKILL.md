@@ -4,7 +4,7 @@ description: Gates and identifier chains for the ensembl_* tools. Covers checkin
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -46,6 +46,6 @@ Not here: population allele frequencies (colocated VEP records carry IDs, clinic
 
 **Confirm the canonical consequence made it past the cap.** The cap on transcript consequences keeps Ensembl's order: by transcript ID, with alleles interleaved, not canonical-first. For a large gene such as TTN, the canonical transcript can sit well past the default cap of 10. A multi-allelic rsID fills the cap with fewer transcripts. Before you report the consequence on the canonical transcript, find a returned row for your gene (`geneId` or `geneSymbol`) with `canonical` or `maneSelect` set; other genes overlapping the same variant carry canonical transcripts of their own. If there isn't one, call again with the cap at 0.
 
-**Request references at the object level that holds them.** A gene's own references don't include RefSeq, GO, CCDS, PDB, or the reviewed UniProt entry. Gene-level `Uniprot_gn` lists every UniProt accession tagged with the gene name, reviewed and unreviewed, all with the same description. `RefSeq_mRNA`, GO, and CCDS sit on the transcript itself. The Swiss-Prot accession (`Uniprot/SWISSPROT`), `RefSeq_peptide`, and PDB sit on the translation: call ensembl_get_xrefs on the canonical transcript with `all_levels`, which returns both levels, or on the `ENSP…`. An empty result for one of these databases at gene level tells you nothing about whether the reference exists.
+**Request references at the object level that holds them.** A gene's own references don't include RefSeq, GO, CCDS, PDB, or the reviewed UniProt entry. Gene-level `Uniprot_gn` lists every UniProt accession tagged with the gene name, reviewed and unreviewed, all with the same description. `RefSeq_mRNA`, GO, and CCDS sit on the transcript itself. The Swiss-Prot accession (`Uniprot/SWISSPROT`), `RefSeq_peptide`, and PDB sit on the translation: call ensembl_get_xrefs on the canonical transcript with `all_levels`, which returns both levels, or on the `ENSP…`. Results come 25 at a time in Ensembl's order (gene-level entries first, at most 5,000 per page via `nextOffset`), so filter by `dbname` or pass `nextOffset` as `offset` when `totalCount` exceeds the page shown. An empty result for one of these databases at gene level tells you nothing about whether the reference exists.
 
 **Fetch both sequences on the same strand before you compare them.** Genomic sequence fetched by gene or transcript ID comes back in the feature's own orientation, so a reverse-strand gene arrives reverse-complemented. A region comes back on the forward strand unless you add `:-1`. The two outputs match only if you request them on the same strand.
