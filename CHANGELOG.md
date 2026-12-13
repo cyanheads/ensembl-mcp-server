@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.3](changelog/0.7.x/0.7.3.md) — 2026-12-13
+
+Enforce lookup object types, add ensembl_get_xrefs paging, accept VEP region+allele notation, fix deletion clinical terms, and adopt mcp-ts-core 0.13.27.
+
 ## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-11-14
 
 ensembl_predict_variant reports strand on records and colocated variants and sends reverse-strand region input on the forward strand. ensembl_query_region and ensembl_get_homology page with offset and nextOffset. The gene and transcript resources refuse IDs Ensembl holds as another object type.
