@@ -480,6 +480,10 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
   const rejectWith = (error: string) =>
     http.route({ match: VEP, respond: () => Response.json({ error }, { status: 400 }) });
 
+  /** The GET region URL the service builds for `region` (chr:start:end:strand) and `allele`. */
+  const regionUrl = (region: string, allele: string) =>
+    `https://rest.ensembl.org/vep/homo_sapiens/region/${encodeURIComponent(region)}/${encodeURIComponent(allele)}?hgvs=1&canonical=1&mane=1`;
+
   it.each([
     [
       'an allele that matches the reference',
@@ -514,7 +518,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       });
       const text = contentText(result);
       expect(readMarkdownText(text)).toContain(error);
-      expect(text).toContain(`Recovery: ${recovery(reason)}`);
+      expect(readMarkdownText(text)).toContain(`Recovery: ${recovery(reason)}`);
       expect(text).toContain(`(reason ${reason})`);
       // A 400 input rejection is answered once, never retried as an outage.
       expect(http.calls).toHaveLength(1);
@@ -828,10 +832,6 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
   });
 
   describe('reverse-strand region input (issue #66)', () => {
-    /** The GET region URL the service builds for `region` (chr:start:end:strand) and `allele`. */
-    const regionUrl = (region: string, allele: string) =>
-      `https://rest.ensembl.org/vep/homo_sapiens/region/${encodeURIComponent(region)}/${encodeURIComponent(allele)}?hgvs=1&canonical=1&mane=1`;
-
     /** Answers each URL in `answers`; any other request is a 400 the tool cannot classify. */
     const respondFrom = (answers: Map<string, unknown>) =>
       http.route({
@@ -1046,6 +1046,200 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       ]);
     });
   });
+
+  describe('dash-range region spelling, optional strand, and local validation (issue #71)', () => {
+    const hgvsUrl = (notation: string) =>
+      `https://rest.ensembl.org/vep/homo_sapiens/hgvs/${encodeURIComponent(notation)}?hgvs=1&canonical=1&mane=1`;
+
+    it.each([
+      ['dash-range forward', '11:5227002-5227002:1/A', '11:5227002:5227002:1', 'A'],
+      ['colon-range forward', '11:5227002:5227002:1/A', '11:5227002:5227002:1', 'A'],
+      ['dash-range omitted strand', '11:5227002-5227002/A', '11:5227002:5227002:1', 'A'],
+      ['colon-range omitted strand', '11:5227002:5227002/A', '11:5227002:5227002:1', 'A'],
+      ['chr-prefixed dash-range', 'chr11:5227002-5227002:1/A', 'chr11:5227002:5227002:1', 'A'],
+      [
+        'lowercase allele preserved on dash strand 1',
+        '11:5227002-5227002:1/a',
+        '11:5227002:5227002:1',
+        'a',
+      ],
+      [
+        'lowercase allele preserved on omitted strand',
+        '11:5227002-5227002/a',
+        '11:5227002:5227002:1',
+        'a',
+      ],
+      ['dash insertion (start === end + 1)', '11:5227003-5227002:1/A', '11:5227003:5227002:1', 'A'],
+      ['dash insertion omitted strand', '11:5227003-5227002/A', '11:5227003:5227002:1', 'A'],
+      ['dash multi-base deletion', '11:5227002-5227004:1/-', '11:5227002:5227004:1', '-'],
+      ['mitochondrial chromosome', 'MT:100-100:1/C', 'MT:100:100:1', 'C'],
+      ['dotted contig name', 'KI270728.1:100-100:1/A', 'KI270728.1:100:100:1', 'A'],
+      [
+        'underscored contig name',
+        'CHR_HSCHR6_MHC_APD_CTG1:100-100:1/A',
+        'CHR_HSCHR6_MHC_APD_CTG1:100:100:1',
+        'A',
+      ],
+      ['hyphenated contig name', 'HLA-A-CTG1:100-200:1/A', 'HLA-A-CTG1:100:200:1', 'A'],
+    ])(
+      'routes %s (%s) to /region/ with no notice',
+      async (_label, variant, expectedRegion, expectedAllele) => {
+        const record = hbbRecord({
+          input: '11 5227002 5227002 T/A 1',
+          allele_string: 'T/A',
+          strand: 1,
+          most_severe_consequence: 'missense_variant',
+          transcript_consequences: hbbConsequences('A', GLU7VAL),
+          colocated_variants: [HGMD, RS334],
+        });
+        http.route({ match: VEP, respond: () => Response.json([record]) });
+
+        const result = await runToolContract(ensemblPredictVariant, { variant });
+        expect(result.isError).toBeUndefined();
+        expect(http.calls.map((c) => c.request.url)).toEqual([
+          regionUrl(expectedRegion, expectedAllele),
+        ]);
+        const structured = result.structuredContent as Structured;
+        expect(structured.results).toHaveLength(1);
+        expect(structured.results[0]!.mostSevereConsequence).toBe('missense_variant');
+        expect(structured.notice).toBeUndefined();
+        expect(readMarkdownText(contentText(result))).toContain('missense_variant');
+      },
+    );
+
+    it.each([
+      ['dash reverse-strand SNV', '11:5227002-5227002:-1/T', '11:5227002:5227002:1', 'A'],
+      ['dash reverse-strand insertion', '11:5227003-5227002:-1/T', '11:5227003:5227002:1', 'A'],
+      ['dash reverse-strand deletion', '11:5227002-5227004:-1/-', '11:5227002:5227004:1', '-'],
+      [
+        'dash reverse-strand slash-separated alleles',
+        '11:5227002-5227002:-1/T/C',
+        '11:5227002:5227002:1',
+        'A/G',
+      ],
+      ['dash reverse-strand SV term', '11:5227000-5228000:-1/DUP', '11:5227000:5228000:1', 'DUP'],
+    ])(
+      'normalizes %s (%s) to forward strand with notice',
+      async (_label, variant, expectedRegion, expectedAllele) => {
+        http.route({
+          match: VEP,
+          respond: () => Response.json([hbbRecord({ allele_string: 'T/A', strand: 1 })]),
+        });
+        const result = await runToolContract(ensemblPredictVariant, { variant });
+        expect(result.isError).toBeUndefined();
+        expect(http.calls.map((c) => c.request.url)).toEqual([
+          regionUrl(expectedRegion, expectedAllele),
+        ]);
+        const expectedNotice = `Converted the reverse-strand input to the forward strand before calling Ensembl: sent ${expectedRegion}/${expectedAllele} for ${variant}. Response alleles read on the forward strand.`;
+        expect((result.structuredContent as Structured).notice).toBe(expectedNotice);
+        expect(readMarkdownText(contentText(result))).toContain(expectedNotice);
+      },
+    );
+
+    it('returns empty-result notice on both surfaces for an empty dash-range response', async () => {
+      http.route({ match: VEP, respond: () => Response.json([]) });
+      const result = await runToolContract(ensemblPredictVariant, {
+        variant: '11:5227002-5227002/A',
+      });
+      expect(result.isError).toBeUndefined();
+      expect(http.calls).toHaveLength(1);
+      const structured = result.structuredContent as Structured & { totalCount: number };
+      expect(structured.totalCount).toBe(0);
+      expect(structured.notice).toContain('No VEP results for "11:5227002-5227002/A"');
+      expect(readMarkdownText(contentText(result))).toContain('No VEP results returned');
+    });
+
+    it.each([
+      ['dash reversed range (start > end + 1)', '11:5227010-5227002:1/A'],
+      ['colon reversed range (start > end + 1)', '11:5227010:5227002:1/A'],
+      ['dash reversed range without strand', '11:5227010-5227002/A'],
+      ['colon reversed range without strand', '11:5227010:5227002/A'],
+      ['dash zero start', '11:0-5227002:1/A'],
+      ['colon zero start', '11:0:5227002:1/A'],
+      ['dash zero end', '11:1-0:1/A'],
+      ['colon zero end', '11:1:0:1/A'],
+      ['dash negative start', '11:-5-10:1/A'],
+      ['dash negative end', '11:5--10:1/A'],
+      ['colon negative start', '11:-5:10:1/A'],
+      ['colon negative end', '11:5:-10:1/A'],
+      ['unsafe integer bound', '11:9007199254740992-9007199254740992:1/A'],
+      ['dash non-numeric start', '11:abc-5227002:1/A'],
+      ['colon non-numeric start', '11:abc:5227002:1/A'],
+      ['dash non-numeric end', '11:5227002-abc:1/A'],
+      ['colon non-numeric end', '11:5227002:abc:1/A'],
+      ['dash invalid strand 2', '11:5227002-5227002:2/A'],
+      ['colon invalid strand 2', '11:5227002:5227002:2/A'],
+      ['dash invalid strand +1', '11:5227002-5227002:+1/A'],
+      ['dash invalid strand 0', '11:5227002-5227002:0/A'],
+      ['dash empty strand', '11:5227002-5227002:/A'],
+      ['dash empty allele with strand', '11:5227002-5227002:1/'],
+      ['colon empty allele with strand', '11:5227002:5227002:1/'],
+      ['dash empty allele without strand', '11:5227002-5227002/'],
+      ['colon empty allele without strand', '11:5227002:5227002/'],
+      ['missing chromosome on dash form', ':5227002-5227002:1/A'],
+      ['extra colon segments before slash', '11:5227002:5227002:1:2/A'],
+    ])(
+      'rejects %s (%s) locally as invalid_notation with 0 upstream requests',
+      async (_label, variant) => {
+        const result = await runToolContract(ensemblPredictVariant, { variant });
+        expect(result.isError).toBe(true);
+        expect(http.calls).toHaveLength(0);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32007,
+            data: {
+              reason: 'invalid_notation',
+              recovery: { hint: recovery('invalid_notation') },
+            },
+          },
+        });
+        const message = (result.structuredContent as { error: { message: string } }).error.message;
+        expect(message).toContain('chr:start-end[:strand]/allele');
+        expect(message).toContain('chr:start:end[:strand]/allele');
+        const text = contentText(result);
+        expect(readMarkdownText(text)).toContain('chr:start-end[:strand]/allele');
+        expect(readMarkdownText(text)).toContain(`Recovery: ${recovery('invalid_notation')}`);
+        expect(text).toContain('(reason invalid_notation)');
+      },
+    );
+
+    it.each([
+      'ENST00000380152.8:c.2T>A',
+      'ENST00000380152.8:c.100-5A>G',
+      'ENST00000380152.8:c.2T>A/G',
+      'ENST00000380152.8:c.100-5A>G/T',
+      '13:g.32316462T>A',
+      '13:g.32316462-32316465del/A',
+      'ENSP00000333994.3:p.Glu7Val',
+      'ENSP00000333994.3:p.Glu7-Val8del/A',
+      'NR_000001.1:n.10-20del/A',
+      'NC_012920.1:m.10-20del/A',
+      'ENST00000380152.8:r.10-20del/A',
+      'ENST123:c.junk',
+    ])('never captures HGVS notation %s on the region route', async (variant) => {
+      http.route({
+        match: VEP,
+        respond: () => Response.json([hbbRecord({ input: variant, strand: 1 })]),
+      });
+      const result = await runToolContract(ensemblPredictVariant, { variant });
+      expect(result.isError).toBeUndefined();
+      expect(http.calls.map((c) => c.request.url)).toEqual([hgvsUrl(variant)]);
+    });
+
+    it('documents both region spellings and default strand across tool, input, and recovery descriptions', () => {
+      expect(ensemblPredictVariant.description).toContain('chr:start-end[:strand]/allele');
+      expect(ensemblPredictVariant.description).toContain('chr:start:end[:strand]/allele');
+      expect(ensemblPredictVariant.input.shape.variant.description).toContain(
+        'chr:start-end[:strand]/allele',
+      );
+      expect(ensemblPredictVariant.input.shape.variant.description).toContain(
+        'chr:start:end[:strand]/allele',
+      );
+      const invalidRecovery = recovery('invalid_notation');
+      expect(invalidRecovery).toContain('chr:start-end[:strand]/allele');
+      expect(invalidRecovery).toContain('chr:start:end[:strand]/allele');
+    });
+  });
 });
 
 describe('ensemblPredictVariant notice composition (issues #61, #66)', () => {
@@ -1225,7 +1419,7 @@ describe('ensemblPredictVariant reverse-strand normalization timing (issue #66)'
     ['a nucleotide run ending in a non-base', (n: number) => `${'ACGT'.repeat(n / 4 - 1)}ACGX`],
     ['a long digit run', (n: number) => '1'.repeat(n)],
     ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
-    ['line breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
+    ['line breaks throughout', (n: number) => `${'  \r\n'.repeat(n / 4)}A`],
   ])(
     'routes and normalizes %s in linear time',
     async (_label, allele) => {
@@ -1236,6 +1430,86 @@ describe('ensemblPredictVariant reverse-strand normalization timing (issue #66)'
         for (let rep = 0; rep < 5; rep++) {
           const small = await perCallMicros(PREFIX + allele(BASE), BASE);
           const large = await perCallMicros(PREFIX + allele(size), size);
+          growth = Math.min(growth, large / Math.max(small, 1));
+          if (size === BASE * 64) leastLargest = Math.min(leastLargest, large);
+        }
+        // Linear growth tracks size/BASE; 4x that stays far below quadratic (size/BASE)^2.
+        expect(growth).toBeLessThan(4 * (size / BASE));
+      }
+      expect(leastLargest).toBeLessThan(250_000);
+    },
+    0,
+  );
+});
+
+describe('ensemblPredictVariant region parser timing (issue #71)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPredictVariantRegion.mockResolvedValue([]);
+    mockPredictVariantHgvs.mockResolvedValue([]);
+  });
+
+  const BASE = 5_000;
+
+  /** Thread CPU time (µs) per handler call, over a batch holding ~320k characters of input. */
+  const perCallMicros = async (variant: string, size: number, expectInvalid: boolean) => {
+    const input = ensemblPredictVariant.input.parse({ variant });
+    const ctxs = Array.from({ length: Math.max(1, Math.round((BASE * 64) / size)) }, () =>
+      createMockContext({ errors: ensemblPredictVariant.errors }),
+    );
+    const start = process.threadCpuUsage();
+    for (const ctx of ctxs) {
+      if (expectInvalid) {
+        let caught: unknown;
+        try {
+          await ensemblPredictVariant.handler(input, ctx);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toMatchObject({ data: { reason: 'invalid_notation' } });
+      } else {
+        await ensemblPredictVariant.handler(input, ctx);
+      }
+    }
+    const used = process.threadCpuUsage(start);
+    return (used.user + used.system) / ctxs.length;
+  };
+
+  it.each([
+    [
+      'repeated region opener with no slash closer',
+      (n: number) => '11:5227002-5227002:1'.repeat(n / 20),
+      false,
+    ],
+    ['long colon run before slash', (n: number) => `11${':1'.repeat(n / 2)}/A`, true],
+    ['long hyphen run in range', (n: number) => `11:${'1-'.repeat(n / 2)}:1/A`, true],
+    [
+      'long digit bounds exceeding safe integer',
+      (n: number) => `11:${'1'.repeat(n / 2)}-${'2'.repeat(n / 2)}:1/A`,
+      true,
+    ],
+    ['long leading-zero start bound', (n: number) => `11:${'0'.repeat(n - 1)}1-1:1/A`, false],
+    [
+      'long slash run in allele',
+      (n: number) => `11:5227002-5227002:-1/${'A/'.repeat(n / 2)}`,
+      false,
+    ],
+    ['line-break suffix in range', (n: number) => `11:${'§1 x'.repeat(n / 4)}\ny-2:1/A`, true],
+    [
+      'repeated CRLF line breaks in range',
+      (n: number) => `11:${'  \r\n'.repeat(n / 4)}-2:1/A`,
+      true,
+    ],
+  ])(
+    'parses or rejects %s in linear time',
+    async (_label, build, expectInvalid) => {
+      await perCallMicros(build(BASE), BASE, expectInvalid); // warm-up
+      let leastLargest = Number.POSITIVE_INFINITY;
+      for (let size = BASE * 2; size <= BASE * 64; size *= 2) {
+        let growth = Number.POSITIVE_INFINITY;
+        for (let rep = 0; rep < 5; rep++) {
+          const small = await perCallMicros(build(BASE), BASE, expectInvalid);
+          const large = await perCallMicros(build(size), size, expectInvalid);
           growth = Math.min(growth, large / Math.max(small, 1));
           if (size === BASE * 64) leastLargest = Math.min(leastLargest, large);
         }

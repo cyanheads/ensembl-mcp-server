@@ -16,6 +16,110 @@ const UNKNOWN_SPECIES = /can not find internal name for species/i;
 const COMPLEMENT = { A: 'T', C: 'G', G: 'C', T: 'A' } as const;
 
 /**
+ * HGVS coordinate-system prefixes right after the reference sequence colon
+ * (`ENST...:c.`, `13:g.`, `ENSP...:p.`, `NR_...:n.`, `MT:m.`, `ENST...:r.`).
+ * Never captured as region+allele even when the string contains `-` or `/`.
+ */
+const HGVS_PREFIX = /^[cgpnmr]\./i;
+const DIGITS = /^\d+$/;
+const RS_ID = /^rs\d+$/i;
+
+type RegionAlleleParse =
+  | { kind: 'none' }
+  | { kind: 'valid'; chr: string; start: number; end: number; strand: '1' | '-1'; allele: string }
+  | { kind: 'invalid'; detail: string };
+
+function parsePositiveSafeInt(raw: string): number | undefined {
+  if (!DIGITS.test(raw)) return undefined;
+  let firstNonZero = 0;
+  while (firstNonZero < raw.length && raw.charCodeAt(firstNonZero) === 48) firstNonZero++;
+  const significantLength = raw.length - firstNonZero;
+  if (significantLength === 0 || significantLength > 16) return undefined;
+  const value = Number(raw.slice(firstNonZero));
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
+
+/**
+ * Parses region+allele input in either `chr:start-end[:strand]/allele` or
+ * `chr:start:end[:strand]/allele` form without backtracking. Returns `none` for
+ * non-region strings (including all HGVS notations and rsIDs) and `invalid` for
+ * region-shaped strings with malformed coordinates, strand, chromosome, or allele.
+ */
+function parseRegionAllele(variant: string): RegionAlleleParse {
+  const slash = variant.indexOf('/');
+  if (slash === -1) return { kind: 'none' };
+
+  const regionPart = variant.slice(0, slash);
+  const allele = variant.slice(slash + 1);
+  const c1 = regionPart.indexOf(':');
+  if (c1 === -1) return { kind: 'none' };
+
+  const chr = regionPart.slice(0, c1);
+  const afterChr = regionPart.slice(c1 + 1);
+  if (HGVS_PREFIX.test(afterChr)) return { kind: 'none' };
+
+  const c2 = afterChr.indexOf(':');
+  const c3 = c2 === -1 ? -1 : afterChr.indexOf(':', c2 + 1);
+  const c4 = c3 === -1 ? -1 : afterChr.indexOf(':', c3 + 1);
+
+  let startRaw: string;
+  let endRaw: string;
+  let strandRaw: string | undefined;
+
+  if (c2 === -1) {
+    const dash = afterChr.indexOf('-');
+    if (dash === -1) return { kind: 'none' };
+    startRaw = afterChr.slice(0, dash);
+    endRaw = afterChr.slice(dash + 1);
+  } else if (c3 === -1) {
+    const part1 = afterChr.slice(0, c2);
+    const part2 = afterChr.slice(c2 + 1);
+    const dash = part1.indexOf('-');
+    if (dash !== -1) {
+      startRaw = part1.slice(0, dash);
+      endRaw = part1.slice(dash + 1);
+      strandRaw = part2;
+    } else {
+      startRaw = part1;
+      endRaw = part2;
+    }
+  } else if (c4 === -1) {
+    startRaw = afterChr.slice(0, c2);
+    endRaw = afterChr.slice(c2 + 1, c3);
+    strandRaw = afterChr.slice(c3 + 1);
+  } else {
+    return { kind: 'invalid', detail: 'too many ":" segments before "/"' };
+  }
+
+  if (!chr) return { kind: 'invalid', detail: 'chromosome name is missing' };
+
+  const start = parsePositiveSafeInt(startRaw);
+  const end = parsePositiveSafeInt(endRaw);
+  if (start === undefined || end === undefined) {
+    return {
+      kind: 'invalid',
+      detail: 'start and end coordinates must be positive safe integers (>= 1)',
+    };
+  }
+  if (start - end > 1) {
+    return {
+      kind: 'invalid',
+      detail: `start (${start}) cannot exceed end + 1 (${end + 1}); use start <= end for substitutions/deletions or start = end + 1 for insertions`,
+    };
+  }
+
+  const strand = strandRaw ?? '1';
+  if (strand !== '1' && strand !== '-1') {
+    return { kind: 'invalid', detail: `strand "${strand}" must be 1 or -1 (or omitted for 1)` };
+  }
+  if (!allele) {
+    return { kind: 'invalid', detail: 'allele after "/" is missing' };
+  }
+
+  return { kind: 'valid', chr, start, end, strand, allele };
+}
+
+/**
  * The forward-strand spelling of a reverse-strand region allele: each `/`-separated
  * nucleotide allele (either case) is reverse-complemented and returned uppercase, since
  * Ensembl reads `A/G` as alleles too; `-`, structural-variant terms (DUP, DEL, INS, …), and
@@ -209,7 +313,7 @@ const VepResultSchema = z.object({
 export const ensemblPredictVariant = tool('ensembl_predict_variant', {
   title: 'Predict Variant Effect',
   description:
-    'Predict the functional consequences of a sequence variant using the Ensembl Variant Effect Predictor (VEP). Accepts three input formats: HGVS notation (transcript-relative, e.g. ENST00000380152.8:c.2T>A, or genomic, e.g. 13:g.32316462T>A); region+allele (chr:start:end:strand/allele, e.g. 1:65568:65568:1/T); and a dbSNP rsID (e.g. rs334). Returns the most severe consequence term, affected transcripts and genes, impact level (HIGH/MODERATE/LOW/MODIFIER), and any colocated known variants with clinical significance. HGVS input: provide the full notation including transcript version for best results. Region+allele input: Ensembl normalizes chromosome names and canonical vertebrate output omits the chr prefix (a chr-prefixed name is also accepted); a reverse-strand (-1) allele is reverse-complemented and sent on the forward strand. Each record and colocated variant reports the strand its alleles read on, which can differ (transcript or protein HGVS on a reverse-strand gene reports -1). By default the response caps transcript consequences (max_transcript_consequences) and per-variant PubMed IDs (max_pubmed_ids_per_variant) to keep large VEP results compact — well-studied variants like rs334 otherwise carry 60+ consequences and 100+ citations. Truthful totals are always reported; set a cap to 0 (or include_all_colocated_pubmed=true) to retrieve the full set.',
+    'Predict the functional consequences of a sequence variant using the Ensembl Variant Effect Predictor (VEP). Accepts three input formats: HGVS notation (transcript-relative, e.g. ENST00000380152.8:c.2T>A, or genomic, e.g. 13:g.32316462T>A); region+allele (chr:start-end[:strand]/allele or chr:start:end[:strand]/allele, e.g. 11:5227002-5227002:1/A or 1:65568:65568:1/T; strand defaults to 1); and a dbSNP rsID (e.g. rs334). Returns the most severe consequence term, affected transcripts and genes, impact level (HIGH/MODERATE/LOW/MODIFIER), and any colocated known variants with clinical significance. HGVS input: provide the full notation including transcript version for best results. Region+allele input: Ensembl normalizes chromosome names and canonical vertebrate output omits the chr prefix (a chr-prefixed name is also accepted); a reverse-strand (-1) allele is reverse-complemented and sent on the forward strand. Each record and colocated variant reports the strand its alleles read on, which can differ (transcript or protein HGVS on a reverse-strand gene reports -1). By default the response caps transcript consequences (max_transcript_consequences) and per-variant PubMed IDs (max_pubmed_ids_per_variant) to keep large VEP results compact — well-studied variants like rs334 otherwise carry 60+ consequences and 100+ citations. Truthful totals are always reported; set a cap to 0 (or include_all_colocated_pubmed=true) to retrieve the full set.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     variant: z
@@ -217,7 +321,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       .trim()
       .min(1)
       .describe(
-        'Variant in one of three formats: (1) HGVS notation — transcript-relative: ENST00000380152.8:c.2T>A; genomic: 13:g.32316462T>A; (2) Region+allele: chr:start:end:strand/allele — e.g. 1:65568:65568:1/T (strand is 1 for forward or -1 for reverse; a -1 allele is read on the reverse strand, reverse-complemented, and sent as its forward-strand equivalent, while "-" and structural-variant terms such as DUP pass unchanged); (3) dbSNP rsID — e.g. rs334. Ensembl normalizes chromosome names; canonical vertebrate output omits the "chr" prefix, though a chr-prefixed name is also accepted.',
+        'Variant in one of three formats: (1) HGVS notation — transcript-relative: ENST00000380152.8:c.2T>A; genomic: 13:g.32316462T>A; (2) Region+allele: chr:start-end[:strand]/allele or chr:start:end[:strand]/allele — e.g. 11:5227002-5227002:1/A, 11:5227002-5227002/A, or 1:65568:65568:1/T (strand is 1 for forward or -1 for reverse and defaults to 1 when omitted; start and end are positive integers with start <= end + 1, where start = end + 1 denotes an insertion; a -1 allele is read on the reverse strand, reverse-complemented, and sent as its forward-strand equivalent, while "-" and structural-variant terms such as DUP pass unchanged); (3) dbSNP rsID — e.g. rs334. Ensembl normalizes chromosome names; canonical vertebrate output omits the "chr" prefix, though a chr-prefixed name is also accepted.',
       ),
     species: z
       .string()
@@ -301,9 +405,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The variant notation is malformed or cannot be parsed by VEP.',
       recovery:
-        'Provide HGVS (transcript-relative ENST…:c.POSREF>ALT or genomic CHR:g.POSREF>ALT), ' +
-        'region+allele (chr:start:end:strand/allele), or a dbSNP rsID (e.g. rs334). ' +
-        'Verify the transcript version matches the current Ensembl release.',
+        'Provide HGVS (transcript-relative ENST…:c.POSREF>ALT or genomic CHR:g.POSREF>ALT), region+allele (chr:start-end[:strand]/allele or chr:start:end[:strand]/allele; strand defaults to 1), or a dbSNP rsID (e.g. rs334). Verify the transcript version matches the current Ensembl release.',
     },
     {
       reason: 'not_found',
@@ -328,11 +430,18 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     ctx.log.info('Predicting variant effect', { variant: input.variant, species: input.species });
     const service = getEnsemblService();
 
-    // Route by input format: region+allele (chr:start:end:strand/allele) → /region;
-    // else a dbSNP rsID (rs followed by digits) → /id; else HGVS notation → /hgvs.
-    const regionAllelePattern = /^([^:]+):(\d+):(\d+):(-?1)\/(.+)$/;
-    const rsIdPattern = /^rs\d+$/i;
-    const regionMatch = input.variant.match(regionAllelePattern);
+    /**
+     * Route by input format: region+allele (`chr:start-end[:strand]/allele` or
+     * `chr:start:end[:strand]/allele`) → /region; else a dbSNP rsID → /id; else HGVS → /hgvs.
+     */
+    const regionParse = parseRegionAllele(input.variant);
+
+    if (regionParse.kind === 'invalid') {
+      throw ctx.fail(
+        'invalid_notation',
+        `Invalid region+allele notation "${input.variant}": ${regionParse.detail}. Expected chr:start-end[:strand]/allele or chr:start:end[:strand]/allele.`,
+      );
+    }
 
     const failOnUnknownSpecies = (msg: string) => {
       if (UNKNOWN_SPECIES.test(msg)) {
@@ -343,16 +452,9 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     // ctx.enrich.notice is last-wins: every fragment collects here and lands as ONE notice.
     const notices: string[] = [];
     let results: VepRecord[];
-    if (regionMatch) {
-      const [, chr, start, end, strand, allele] = regionMatch as [
-        string,
-        string,
-        string,
-        string,
-        string,
-        string,
-      ];
-      /*
+    if (regionParse.kind === 'valid') {
+      const { chr, start, end, strand, allele } = regionParse;
+      /**
        * GET /vep/{species}/region reads a -1 request's reference on the minus strand but
        * scores its allele as a forward-strand base, so a reverse-strand input goes out as
        * its forward-strand equivalent. (POST applies -1 as documented, but answers a
@@ -367,7 +469,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
         );
       }
       results = await service
-        .predictVariantRegion(chr, Number(start), Number(end), 1, sentAllele, input.species, ctx)
+        .predictVariantRegion(chr, start, end, 1, sentAllele, input.species, ctx)
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           failOnUnknownSpecies(msg);
@@ -383,7 +485,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
           }
           throw err;
         });
-    } else if (rsIdPattern.test(input.variant)) {
+    } else if (RS_ID.test(input.variant)) {
       results = await service
         .predictVariantId(input.variant, input.species, ctx)
         .catch((err: unknown) => {
