@@ -267,8 +267,8 @@ describe('VEP annotation preservation', () => {
       { '-': ['pathogenic'] },
     ],
     [
-      'a multi-base two-sided anchored deletion (ATGCCG/ATG)',
-      { allele_string: 'ATGCCG/ATG', clin_sig_allele: ':pathogenic' },
+      'a multi-base two-sided anchored deletion (ATGCCGAT/ATGAT)',
+      { allele_string: 'ATGCCGAT/ATGAT', clin_sig_allele: ':pathogenic' },
       { '-': ['pathogenic'] },
     ],
     [
