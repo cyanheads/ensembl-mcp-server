@@ -14,6 +14,8 @@
 /docs/
 /changelog/
 /coverage/
+/.vitest/
+/node_modules/.vitest-cache/
 /logs/
 /.cache/
 /.github/
@@ -33,4 +35,5 @@
 /wrangler.toml
 /biome.json
 /tsconfig*.json
+/.tsbuildinfo*
 /vitest.config.ts

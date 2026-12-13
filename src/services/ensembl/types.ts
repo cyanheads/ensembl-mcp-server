@@ -275,8 +275,7 @@ export type AliasResolution =
  * does not, the name of the species' mitochondrion, if one is recognizable.
  */
 export type MitochondrionAliasCheck =
-  | { resolves: true }
-  | { resolves: false; mitochondrion?: string };
+  { resolves: true } | { resolves: false; mitochondrion?: string };
 
 export type TranscriptSummary = {
   id: string;
