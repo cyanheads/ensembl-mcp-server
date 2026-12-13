@@ -8,8 +8,9 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
   baseUrl: z
-    .string()
+    .url({ protocol: /^https?$/ })
     .default('https://rest.ensembl.org')
+    .transform((url) => url.replace(/\/+$/, ''))
     .describe(
       'Ensembl REST API base URL. Override to point at the GRCh37 legacy endpoint (https://grch37.rest.ensembl.org) or a local mirror.',
     ),

@@ -20,6 +20,7 @@
         "MCP_TRANSPORT_TYPE": "stdio",
         "MCP_AUTH_MODE": "none",
         "NODE_ENV": "production",
+        "ENSEMBL_BASE_URL": "${user_config.base_url}",
         "ENSEMBL_CLAMP_LIMITS": "${user_config.clamp_limits}"
       }
     }
@@ -30,10 +31,17 @@
   "tools_generated": true,
   "prompts_generated": true,
   "user_config": {
+    "base_url": {
+      "type": "string",
+      "title": "Ensembl REST API base URL",
+      "description": "Override the default GRCh38 endpoint (https://rest.ensembl.org), e.g. https://grch37.rest.ensembl.org for GRCh37 or a local mirror. Leave blank for the default.",
+      "default": "",
+      "required": false
+    },
     "clamp_limits": {
       "type": "boolean",
       "title": "Clamp oversized page requests",
-      "description": "Clamp an ensembl_query_region max_results above 5,000 to 5,000 with a notice. Turn off to reject larger values instead.",
+      "description": "Clamp an ensembl_query_region or ensembl_get_xrefs max_results above 5,000 to 5,000 with a notice. Turn off to reject larger values instead.",
       "default": true,
       "required": false
     }
