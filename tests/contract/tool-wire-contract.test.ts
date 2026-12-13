@@ -280,6 +280,31 @@ describe('tool wire contract — input pre-validation', () => {
     const structured = result.structuredContent as { results: VepRecord[] };
     expect(structured.results[0]?.transcriptConsequences).toHaveLength(1);
   });
+
+  it('rewrites maxResults and allLevels aliases on ensembl_get_xrefs', async () => {
+    mockGetXrefsById.mockResolvedValueOnce([
+      { dbname: 'GO', dbDisplayName: 'GO', primaryId: 'GO:0000001' },
+      { dbname: 'GO', dbDisplayName: 'GO', primaryId: 'GO:0000002' },
+      { dbname: 'GO', dbDisplayName: 'GO', primaryId: 'GO:0000003' },
+    ]);
+
+    const result = await runToolContract(ensemblGetXrefs, {
+      id: 'ENSG00000141510',
+      dbName: 'GO',
+      allLevels: true,
+      maxResults: 2,
+    } as never);
+
+    expect(result.isError).toBeUndefined();
+    expect(mockGetXrefsById).toHaveBeenCalledWith('ENSG00000141510', 'GO', expect.anything(), true);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 3,
+      nextOffset: 2,
+      truncated: true,
+      shown: 2,
+      cap: 2,
+    });
+  });
 });
 
 describe('tool wire contract — nested success payload', () => {
@@ -390,6 +415,75 @@ describe('tool wire contract — sequence window (issue #19)', () => {
     expect(text).toContain(full.slice(10_000, 15_000));
     expect(text).toContain('15,001 bp');
     expect(text).toContain('next offset 15000');
+    expect(text).toContain(`> ${structured.notice}`);
+  });
+});
+
+describe('tool wire contract — xref paging (issue #68)', () => {
+  const rows = [
+    { dbname: 'EntrezGene', dbDisplayName: 'EntrezGene', primaryId: '7157', displayId: 'TP53' },
+    { dbname: 'HGNC', dbDisplayName: 'HGNC Symbol', primaryId: 'HGNC:11998', displayId: 'TP53' },
+    { dbname: 'MIM_GENE', dbDisplayName: 'MIM gene', primaryId: '191170', displayId: '191170' },
+  ];
+
+  it('carries the same page slice, totalCount, nextOffset, and notice on both surfaces', async () => {
+    mockGetXrefsById.mockResolvedValueOnce(rows);
+    const result = await runToolContract(ensemblGetXrefs, {
+      id: 'ENSG00000141510',
+      max_results: 2,
+    });
+
+    expect(result.isError).toBeUndefined();
+    const structured = result.structuredContent as {
+      xrefs: Array<{ primaryId?: string }>;
+      totalCount: number;
+      nextOffset?: number;
+      truncated?: boolean;
+      shown?: number;
+      cap?: number;
+      notice?: string;
+    };
+    expect(structured).toMatchObject({
+      totalCount: 3,
+      nextOffset: 2,
+      truncated: true,
+      shown: 2,
+      cap: 2,
+    });
+    expect(structured.xrefs.map((x) => x.primaryId)).toEqual(['7157', 'HGNC:11998']);
+
+    const text = contentText(result);
+    expect(text).toContain('**Total:** 2 of 3');
+    expect(text).toContain('**Next offset:** 2');
+    expect(text).toContain('HGNC:11998');
+    expect(text).not.toContain('191170');
+    expect(text).toContain(`> ${structured.notice}`);
+  });
+
+  it('carries past-end totalCount and notice on both surfaces', async () => {
+    mockGetXrefsById.mockResolvedValueOnce(rows);
+    const result = await runToolContract(ensemblGetXrefs, {
+      id: 'ENSG00000141510',
+      offset: 3,
+    });
+
+    expect(result.isError).toBeUndefined();
+    const structured = result.structuredContent as {
+      xrefs: unknown[];
+      totalCount: number;
+      nextOffset?: number;
+      notice?: string;
+    };
+    expect(structured.xrefs).toEqual([]);
+    expect(structured.totalCount).toBe(3);
+    expect(structured).not.toHaveProperty('nextOffset');
+    expect(structured.notice).toContain(
+      'offset 3 is at or past the end of the 3 matching cross-references',
+    );
+
+    const text = contentText(result);
+    expect(text).toContain('**Total:** 0 of 3');
+    expect(text).toContain('No cross-references on this page — 3 cross-references match in total.');
     expect(text).toContain(`> ${structured.notice}`);
   });
 });

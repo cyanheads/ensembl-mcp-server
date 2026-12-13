@@ -5,13 +5,14 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
-  ATTR_MCP_TOOL_NAME,
-  createCounter,
-  escapeMarkdownInline,
-} from '@cyanheads/mcp-ts-core/utils';
-import { getServerConfig } from '@/config/server-config.js';
-import { pageOf, pastEndNotice } from '@/mcp-server/tools/paging.js';
+  applyPageCap,
+  cappedMaxResultsSchema,
+  PAGE_CAP,
+  pageOf,
+  pastEndNotice,
+} from '@/mcp-server/tools/paging.js';
 import {
   isMitochondrionAlias,
   isReversed,
@@ -33,19 +34,6 @@ const FEATURE_TYPES = ['gene', 'transcript', 'variation', 'regulatory', 'exon'] 
  * Ensembl returns them unfiltered.
  */
 const BIOTYPE_FILTERED: ReadonlySet<string> = new Set(['gene', 'transcript', 'exon']);
-
-/**
- * Most features one page returns. Ensembl serves the whole overlap set with no
- * paging, so the cap is the measured ~1 MB-per-surface point: 5,000 BRCA2
- * variation rows render 0.77 MB of structuredContent and 0.74 MB of content[].
- */
-const PAGE_CAP = 5000;
-
-const clampedCounter = createCounter(
-  'ensembl.count_input.clamped',
-  'Count inputs clamped to their per-call cap',
-  '{calls}',
-);
 
 /** Ensembl's rejection of an unknown species; it quotes the name it could not find. */
 const UNKNOWN_SPECIES = /can not find internal name for species/i;
@@ -145,37 +133,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
       .describe(
         "Optional biotype filter (e.g. protein_coding, lncRNA), applied by Ensembl to gene, transcript, and exon features — an exon by its parent transcript's biotype. Variation and regulatory features carry no biotype and come back unfiltered. Case-sensitive (lncRNA, not lncrna); remove the filter to inspect every matching feature.",
       ),
-    max_results: z
-      .number()
-      .min(0)
-      .check((payload) => {
-        if (!Number.isInteger(payload.value)) {
-          payload.issues.push({ code: 'invalid_type', expected: 'int', input: payload.value });
-        } else if (payload.value > PAGE_CAP && !getServerConfig().clampLimits) {
-          payload.issues.push({
-            code: 'too_big',
-            origin: 'number',
-            maximum: PAGE_CAP,
-            inclusive: true,
-            input: payload.value,
-          });
-        }
-      })
-      .default(25)
-      .describe(
-        'Number of features to return, counted from offset. Default 25; 0 returns 5,000 and says so. A value above 5,000 is clamped to 5,000 with a notice, or rejected where the server is set to reject it. totalCount always reports the full number found.',
-      )
-      .meta({
-        /**
-         * `.int()` would advertise and enforce Number.MAX_SAFE_INTEGER, so the integer
-         * type is declared here. A getter, so every emission reads the switch: the
-         * cap is advertised as the maximum only while values above it are rejected.
-         */
-        type: 'integer',
-        get maximum() {
-          return getServerConfig().clampLimits ? undefined : PAGE_CAP;
-        },
-      }),
+    max_results: cappedMaxResultsSchema('features'),
     offset: z
       .number()
       .int()
@@ -344,16 +302,12 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
 
     // 0 or a value above the cap asks for as many features as one page holds. Strict
     // mode rejects a value above the cap at the schema, so only 0 is clamped there.
-    const limit =
-      input.max_results === 0 || input.max_results > PAGE_CAP ? PAGE_CAP : input.max_results;
-    const clamped = limit !== input.max_results;
-    if (clamped) {
-      ctx.log.info('Clamped max_results to the page cap', {
-        requested: input.max_results,
-        applied: limit,
-      });
-      clampedCounter.add(1, { [ATTR_MCP_TOOL_NAME]: 'ensembl_query_region' });
-    }
+    const { limit, clampNotice } = applyPageCap(
+      input.max_results,
+      'ensembl_query_region',
+      'features',
+      ctx.log,
+    );
 
     // Ensembl returns the full overlap set with no paging, so every page re-reads it and
     // slices one total order: requested type, start, end, id, then parentId (an exon is
@@ -407,10 +361,8 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     } else if (input.offset >= totalCount) {
       fragments.push(pastEndNotice('features', input.offset, totalCount));
     }
-    if (clamped) {
-      fragments.push(
-        `Requested max_results ${input.max_results}; applied ${limit}, the most features one page returns.`,
-      );
+    if (clampNotice) {
+      fragments.push(clampNotice);
     }
     if (nextOffset !== undefined) {
       fragments.push(

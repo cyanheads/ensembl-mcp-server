@@ -6,6 +6,13 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import {
+  applyPageCap,
+  cappedMaxResultsSchema,
+  PAGE_CAP,
+  pageOf,
+  pastEndNotice,
+} from '@/mcp-server/tools/paging.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
 
@@ -52,7 +59,7 @@ const XrefEntrySchema = z.object({
 export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
   title: 'Get Cross-Database References',
   description:
-    'Retrieve cross-database references for a gene or feature — HGNC, UniProt, EntrezGene, OMIM, RefSeq, Reactome, and others. Returns each xref with its database name, primary ID, display ID, and description, plus how Ensembl assigned it (infoType, infoText) and its evidence codes (linkageTypes, such as GO evidence codes) when supplied. By default only the requested object level is queried; all_levels=true includes transcript and translation references for a gene. The dbname filter narrows this scope. IDs returned here chain onward: a Uniprot/SWISSPROT accession to UniProt (protein function) and PubChem (bioassays against the protein), MIM_GENE to OMIM (disease), Reactome_gene and Reactome to Reactome (pathways), and PDB to structure sources. Requires an Ensembl stable ID — use ensembl_lookup_gene to get the ENSG… ID first. Common dbname values: HGNC, Uniprot_gn, Uniprot/SWISSPROT (reviewed UniProt accession, held on the translation: use all_levels=true from a gene or transcript), EntrezGene, MIM_GENE, RefSeq_mRNA, RefSeq_peptide, Reactome_gene (gene pathways), Reactome (translation pathways), GO (Gene Ontology), ChEMBL.',
+    "Retrieve cross-database references for a gene or feature — HGNC, UniProt, EntrezGene, OMIM, RefSeq, Reactome, and others. Returns each xref with its database name, primary ID, display ID, and description, plus how Ensembl assigned it (infoType, infoText) and its evidence codes (linkageTypes, such as GO evidence codes) when supplied. By default only the requested object level is queried; all_levels=true includes transcript and translation references for a gene. The dbname filter narrows this scope. IDs returned here chain onward: a Uniprot/SWISSPROT accession to UniProt (protein function) and PubChem (bioassays against the protein), MIM_GENE to OMIM (disease), Reactome_gene and Reactome to Reactome (pathways), and PDB to structure sources. Requires an Ensembl stable ID — use ensembl_lookup_gene to get the ENSG… ID first. Common dbname values: HGNC, Uniprot_gn, Uniprot/SWISSPROT (reviewed UniProt accession, held on the translation: use all_levels=true from a gene or transcript), EntrezGene, MIM_GENE, RefSeq_mRNA, RefSeq_peptide, Reactome_gene (gene pathways), Reactome (translation pathways), GO (Gene Ontology), ChEMBL. Cross-references keep Ensembl's own order (gene-level entries first, then transcript and translation entries) and are returned max_results at a time (default 25, at most 5,000 per page); totalCount reports every match, and when more follow, nextOffset is the offset for the next page.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     id: z
@@ -75,6 +82,15 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
         'Include references on child objects: a gene includes its transcripts and translations. ' +
           'Default false queries only the requested object level, independently of dbname.',
       ),
+    max_results: cappedMaxResultsSchema('cross-references'),
+    offset: z
+      .number()
+      .int()
+      .min(0)
+      .default(0)
+      .describe(
+        "0-based position in Ensembl's cross-reference order where the returned page starts. Default 0. Pass nextOffset from a previous response to fetch the following page; an offset at or past totalCount returns no cross-references.",
+      ),
   }),
   output: z.object({
     xrefs: z
@@ -83,14 +99,42 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
           'A single cross-database reference entry with database name, primary ID, and description.',
         ),
       )
-      .describe('Cross-database references for the queried Ensembl ID.'),
-    totalCount: z.number().describe('Total number of cross-references returned.'),
+      .describe(
+        "One page of cross-database references for the queried Ensembl ID, in Ensembl's order: at most max_results entries starting at offset.",
+      ),
+    totalCount: z
+      .number()
+      .describe(
+        'Total number of matching cross-references before offset and max_results. Exceeds the returned xrefs count when the list was paged.',
+      ),
+    nextOffset: z
+      .number()
+      .optional()
+      .describe(
+        'Offset of the first cross-reference after this page — pass it as offset to fetch the next page. Present only when more cross-references follow.',
+      ),
     queriedId: z
       .string()
       .describe('The Ensembl stable ID as submitted, including any version suffix.'),
   }),
   enrichment: {
-    notice: z.string().optional().describe('Guidance when no cross-references are found.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Guidance about the result set: empty, offset past the end, max_results clamped, or more cross-references following.',
+      ),
+    truncated: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when more cross-references follow this page; pass nextOffset as offset to continue.',
+      ),
+    shown: z.number().optional().describe('Number of cross-references returned on this page.'),
+    cap: z
+      .number()
+      .optional()
+      .describe('The max_results value applied to this page, after any clamp to 5,000.'),
   },
 
   enrichmentTrailer: {
@@ -108,7 +152,13 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
   ],
 
   async handler(input, ctx) {
-    ctx.log.info('Getting xrefs', { id: input.id, dbname: input.dbname });
+    ctx.log.info('Getting xrefs', {
+      id: input.id,
+      dbname: input.dbname,
+      allLevels: input.all_levels,
+      maxResults: input.max_results,
+      offset: input.offset,
+    });
     const service = getEnsemblService();
     const dbname = input.dbname?.trim() || undefined;
 
@@ -122,27 +172,86 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
         throw err;
       });
 
-    if (xrefs.length === 0) {
+    // 0 or a value above the cap asks for as many cross-references as one page holds.
+    // Strict mode rejects a value above the cap at the schema, so only 0 is clamped there.
+    const { limit, clampNotice } = applyPageCap(
+      input.max_results,
+      'ensembl_get_xrefs',
+      'cross-references',
+      ctx.log,
+    );
+
+    // Ensembl returns the full xref list in a repeatable order (gene-level entries first,
+    // then transcript and translation entries) with no upstream paging, so every page
+    // re-reads and slices it while totalCount stays the true pre-page count.
+    const totalCount = xrefs.length;
+    const { page, nextOffset } = pageOf(xrefs, input.offset, limit);
+
+    // ctx.enrich.notice is last-wins, so every applicable fragment composes into ONE string.
+    const fragments: string[] = [];
+    if (totalCount === 0) {
       // Name the dbname filter only when the request carried one.
       const remedy = input.all_levels
         ? `Try a more specific feature ID${dbname ? ' or remove the dbname filter within this scope' : ''}.`
         : `Try all_levels=true to include child-object references, or a more specific feature ID.${dbname ? ' Remove the dbname filter to see other databases within this scope.' : ''}`;
-      ctx.enrich.notice(
+      fragments.push(
         `No cross-references found for ${input.id}${dbname ? ` with dbname filter "${dbname}"` : ''}. ${remedy}`,
       );
+    } else if (input.offset >= totalCount) {
+      fragments.push(pastEndNotice('cross-references', input.offset, totalCount));
     }
-    ctx.enrich.total(xrefs.length);
+    if (clampNotice) {
+      fragments.push(clampNotice);
+    }
+    if (nextOffset !== undefined) {
+      const routes = [
+        `offset ${nextOffset} (nextOffset) for the next page`,
+        ...(limit < PAGE_CAP ? [`raise max_results (at most ${PAGE_CAP})`] : []),
+        ...(!dbname ? ['filter by dbname'] : []),
+      ];
+      const tail =
+        routes.length === 1
+          ? routes[0]
+          : routes.length === 2
+            ? `${routes[0]}, or ${routes[1]}`
+            : `${routes[0]}, ${routes[1]}, or ${routes[2]}`;
+      fragments.push(
+        `Showing ${page.length} of ${totalCount} cross-references from offset ${input.offset}. Call again with ${tail}.`,
+      );
+    }
+    if (fragments.length > 0) {
+      const guidance = fragments.join(' ');
+      if (nextOffset !== undefined) {
+        ctx.enrich.truncated({ shown: page.length, cap: limit, guidance });
+      } else {
+        ctx.enrich.notice(guidance);
+      }
+    }
 
-    return { xrefs, totalCount: xrefs.length, queriedId: input.id };
+    return {
+      xrefs: page,
+      totalCount,
+      ...(nextOffset !== undefined && { nextOffset }),
+      queriedId: input.id,
+    };
   },
 
   format: (result) => {
     const lines: string[] = [];
     lines.push(renderHeading(2, `Cross-References for ${result.queriedId}`));
-    lines.push(`**Total:** ${result.totalCount}\n`);
+    const shown = result.xrefs.length;
+    const totalLabel =
+      result.totalCount > shown ? `${shown} of ${result.totalCount}` : `${result.totalCount}`;
+    lines.push(`**Total:** ${totalLabel}`);
+    if (result.nextOffset !== undefined) lines.push(`**Next offset:** ${result.nextOffset}`);
+    lines.push('');
 
     if (result.xrefs.length === 0) {
-      lines.push('No cross-references found.');
+      lines.push(
+        result.totalCount === 0
+          ? 'No cross-references found.'
+          : `No cross-references on this page — ${result.totalCount} cross-references match in total.`,
+      );
       return [{ type: 'text', text: lines.join('\n') }];
     }
 

@@ -30,7 +30,7 @@
         },
         {
           "name": "ENSEMBL_CLAMP_LIMITS",
-          "description": "Clamp an ensembl_query_region max_results above 5,000 to 5,000 with a notice. Set false to advertise 5,000 as the schema maximum and reject larger values.",
+          "description": "Clamp an ensembl_query_region or ensembl_get_xrefs max_results above 5,000 to 5,000 with a notice. Set false to advertise 5,000 as the schema maximum and reject larger values.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"
@@ -69,7 +69,7 @@
         },
         {
           "name": "ENSEMBL_CLAMP_LIMITS",
-          "description": "Clamp an ensembl_query_region max_results above 5,000 to 5,000 with a notice. Set false to advertise 5,000 as the schema maximum and reject larger values.",
+          "description": "Clamp an ensembl_query_region or ensembl_get_xrefs max_results above 5,000 to 5,000 with a notice. Set false to advertise 5,000 as the schema maximum and reject larger values.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"

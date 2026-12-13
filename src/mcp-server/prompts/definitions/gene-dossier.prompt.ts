@@ -80,16 +80,20 @@ export const ensemblGeneDossierPrompt = prompt('ensembl_gene_dossier', {
           `no ortholog in that species; record a failed call with its error reason, not as a ` +
           `missing ortholog.\n\n` +
           `6. **Get external database IDs** — call \`ensembl_get_xrefs\` twice:\n` +
-          `   - The stable gene ID from step 1, with no dbname and all_levels left false. Record the ` +
+          `   - The stable gene ID from step 1, with no dbname and all_levels left false. Results ` +
+          `come 25 at a time in Ensembl's order, with core gene-level IDs on page 1; record the ` +
           `HGNC ID (dbname=HGNC; a non-human gene carries its own nomenclature ID instead, such as ` +
-          `MGI for mouse), NCBI Gene ID (dbname=EntrezGene), and OMIM gene ID (dbname=MIM_GENE) when present.\n` +
+          `MGI for mouse), NCBI Gene ID (dbname=EntrezGene), and OMIM gene ID (dbname=MIM_GENE) ` +
+          `when present (filter by dbname or pass nextOffset as offset if totalCount exceeds the ` +
+          `rows shown and an ID is missing).\n` +
           `   - The canonical transcript ID from step 1, with all_levels=true and ` +
           `dbname="Uniprot/SWISSPROT". Record its primaryId as the reviewed UniProt accession. ` +
           `An empty result means no reviewed UniProt entry is linked: record that, and don't ` +
           `substitute an unreviewed accession.\n` +
           `   Take the RefSeq transcript from step 1's maneSelect when present; it needs no call. ` +
-          `Never pass the gene ID with all_levels=true: that returns every transcript's references, ` +
-          `thousands of rows for a well-studied gene.\n\n` +
+          `Never pass the gene ID with all_levels=true without dbname: that queries every ` +
+          `transcript's references (thousands of matches for a well-studied gene, paged 25 at a ` +
+          `time, at most 5,000 per page), burying the canonical translation's accession past page 1.\n\n` +
           `7. **Synthesize the dossier** — compile your findings into a structured report with sections:\n` +
           `   - Gene overview (ID, location, biotype, description)\n` +
           `   - Protein sequence summary (length, first 50 aa, key domains if known)\n` +

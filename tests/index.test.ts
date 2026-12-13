@@ -12,6 +12,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadServerConfig } from '@/config/server-config.js';
+import { ensemblGetXrefs } from '@/mcp-server/tools/definitions/get-xrefs.tool.js';
 import { ensemblQueryRegion } from '@/mcp-server/tools/definitions/query-region.tool.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
 
@@ -30,8 +31,10 @@ vi.mock('@cyanheads/mcp-ts-core', async (importOriginal) => {
 });
 
 /** The `max_results` property of the input schema tools/list advertises. */
-function advertisedMaxResults(): Record<string, unknown> {
-  const schema = ensemblQueryRegion.input['~standard'].jsonSchema.input({
+function advertisedMaxResults(
+  def: typeof ensemblQueryRegion | typeof ensemblGetXrefs,
+): Record<string, unknown> {
+  const schema = def.input['~standard'].jsonSchema.input({
     target: 'draft-2020-12',
   }) as { properties: Record<string, unknown> };
   return JSON.parse(JSON.stringify(schema.properties.max_results)) as Record<string, unknown>;
@@ -47,7 +50,8 @@ describe('server entry point setup()', () => {
     vi.stubEnv('ENSEMBL_CLAMP_LIMITS', undefined);
     vi.stubEnv('ENSEMBL_BASE_URL', undefined);
     // tool() emits the schema at import, before the framework has loaded .env.
-    expect(advertisedMaxResults()).not.toHaveProperty('maximum');
+    expect(advertisedMaxResults(ensemblQueryRegion)).not.toHaveProperty('maximum');
+    expect(advertisedMaxResults(ensemblGetXrefs)).not.toHaveProperty('maximum');
     // The framework loads .env when createApp() starts, then calls setup().
     vi.stubEnv('ENSEMBL_CLAMP_LIMITS', 'false');
     vi.stubEnv('ENSEMBL_BASE_URL', 'https://grch37.rest.ensembl.org');
@@ -55,7 +59,8 @@ describe('server entry point setup()', () => {
     expect(app.options?.setup).toBeTypeOf('function');
     app.options?.setup?.({ config: {} as AppConfig, storage: createInMemoryStorage() });
 
-    expect(advertisedMaxResults()).toMatchObject({ maximum: 5000 });
+    expect(advertisedMaxResults(ensemblQueryRegion)).toMatchObject({ maximum: 5000 });
+    expect(advertisedMaxResults(ensemblGetXrefs)).toMatchObject({ maximum: 5000 });
     const http = createFetchMock([
       {
         match: () => true,
