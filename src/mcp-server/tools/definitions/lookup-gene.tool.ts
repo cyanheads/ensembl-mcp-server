@@ -6,11 +6,11 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
-import type { GeneRecord } from '@/services/ensembl/types.js';
+import type { GeneRecord, OtherObject } from '@/services/ensembl/types.js';
 
 /** Ensembl's answer when `/lookup/symbol` has no gene with that current name. */
 const DIRECT_MISS = /No valid lookup found for symbol/i;
@@ -95,11 +95,9 @@ const SucceededItemSchema = GeneResultSchema.extend({
 const FailedItemSchema = z.object({
   query: z.string().describe('The submitted ID or symbol.'),
   reason: z
-    .enum(['not_found', 'ambiguous', 'unavailable'])
+    .enum(['not_found', 'ambiguous', 'wrong_object_type', 'unavailable'])
     .describe(
-      'not_found: nothing matched. ambiguous: the symbol is a synonym of several genes, ' +
-        'listed in candidates. unavailable: Ensembl did not answer the synonym lookup for ' +
-        'this symbol after retries, so whether it matches is unknown — retry it.',
+      'not_found: nothing matched. ambiguous: the symbol is a synonym of several genes, listed in candidates. wrong_object_type: Ensembl holds the ID as a non-gene, non-transcript object (e.g. Translation or Exon). unavailable: Ensembl did not answer a follow-up lookup (synonym lookup or expanded-batch type check), so whether this item matches is unknown — retry it.',
     ),
   error: z.string().describe('What went wrong for this item.'),
   recovery: z.string().describe('The next step for this item.'),
@@ -127,8 +125,30 @@ type FailedItem = z.infer<typeof FailedItemSchema>;
 
 /** Next step for a batch symbol whose synonym lookup Ensembl left unanswered. */
 const UNAVAILABLE_RECOVERY =
-  'Ensembl did not answer the synonym lookup for this symbol. Retry the call, or look the ' +
-  'symbol up alone with the symbol field.';
+  'Ensembl did not answer the synonym lookup for this symbol. Retry the call, or look the symbol up alone with the symbol field.';
+
+/** Next step for a batch ID that Ensembl omitted from an expanded lookup when the unexpanded type check failed. */
+const EXPANDED_TYPE_CHECK_UNAVAILABLE_RECOVERY =
+  'Ensembl omitted this ID from the expanded lookup and the unexpanded type check failed, so whether it is missing or a non-gene/non-transcript ID is unknown. Retry the call, or look the ID up with expand_transcripts set to false.';
+
+/** Error text when Ensembl holds `id` as a type `ensembl_lookup_gene` does not serve. */
+function wrongObjectMessage(id: string, { objectType, parentId }: OtherObject): string {
+  return `${id} is not a gene or transcript: its Ensembl object_type is ${objectType}.${parentId ? ` Its parent is ${parentId}.` : ''}`;
+}
+
+/** Where to read what `id` names, by the type Ensembl holds it as; undefined falls back to the contract recovery. */
+function wrongObjectHint(id: string, { objectType, parentId }: OtherObject): string | undefined {
+  switch (objectType) {
+    case 'Translation':
+      return parentId
+        ? `Look up its parent transcript with ensembl_lookup_gene (id ${parentId}), or fetch the protein sequence with ensembl_get_sequence (id ${id}, type "protein").`
+        : `Fetch the protein sequence with ensembl_get_sequence (id ${id}, type "protein").`;
+    case 'Exon':
+      return `Fetch the exon sequence with ensembl_get_sequence (id ${id}).`;
+    default:
+      return undefined;
+  }
+}
 
 /** Retry guidance for a symbol shared by several genes, naming each candidate's ID. */
 function ambiguityGuidance(symbol: string, species: string, candidates: GeneRecord[]): string {
@@ -168,9 +188,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
       .string()
       .optional()
       .describe(
-        'Ensembl stable gene ID (e.g. ENSG00000139618). A version suffix on an ENS… ID ' +
-          '(ENSG00000139618.19) is dropped before the lookup, which returns the current version. ' +
-          'Species is not required for ID lookup.',
+        'Ensembl stable gene or transcript ID (e.g. ENSG00000139618, ENST00000335295). A version suffix on an ENS… or LRG ID (ENSG00000139618.19) is dropped before the lookup, which returns the current version. IDs for other Ensembl object types (e.g. Translation/ENSP… or Exon/ENSE…) are rejected as wrong_object_type. Species is not required for ID lookup.',
       ),
     species: z
       .string()
@@ -273,6 +291,13 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
         '(homo_sapiens, not Human).',
     },
     {
+      reason: 'wrong_object_type',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Ensembl holds the stable ID as a translation, exon, or other object type rather than a gene or transcript.',
+      recovery:
+        'Pass a gene (ENSG…) or transcript (ENST…) stable ID. For a translation (protein), call ensembl_lookup_gene on its parent transcript ID or ensembl_get_sequence with type "protein"; for an exon, call ensembl_get_sequence.',
+    },
+    {
       reason: 'no_input',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Neither symbol, id, ids, nor symbols was provided.',
@@ -308,6 +333,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
     }
 
     const notFoundRecovery = ctx.recoveryFor('not_found').recovery.hint;
+    const wrongObjectRecovery = ctx.recoveryFor('wrong_object_type').recovery.hint;
 
     // --- Batch by IDs ---
     if (input.ids?.length) {
@@ -318,9 +344,23 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
       const succeeded: SucceededItem[] = [];
       const failed: FailedItem[] = [];
       for (const id of ids) {
-        const gene = map.get(id);
-        if (gene) {
-          succeeded.push({ query: id, ...gene });
+        const entry = map.get(id);
+        if (entry?.kind === 'gene') {
+          succeeded.push({ query: id, ...entry.gene });
+        } else if (entry?.kind === 'other') {
+          failed.push({
+            query: id,
+            reason: 'wrong_object_type',
+            error: wrongObjectMessage(id, entry),
+            recovery: wrongObjectHint(id, entry) ?? wrongObjectRecovery,
+          });
+        } else if (entry?.kind === 'unavailable') {
+          failed.push({
+            query: id,
+            reason: 'unavailable',
+            error: `Ensembl omitted ${id} from the expanded lookup and the unexpanded type check failed: ${entry.error.message}`,
+            recovery: EXPANDED_TYPE_CHECK_UNAVAILABLE_RECOVERY,
+          });
         } else {
           failed.push({
             query: id,
@@ -455,16 +495,25 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
 
     // --- Single ID ---
     if (input.id?.trim()) {
-      const gene = await service
-        .lookupGeneById(input.id.trim(), input.expand_transcripts, ctx)
+      const id = input.id.trim();
+      const found = await service
+        .lookupGeneById(id, input.expand_transcripts, ctx)
         .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/not found|no stable id/i.test(msg)) {
-            throw ctx.fail('not_found', `Gene ID "${input.id}" not found in Ensembl.`);
+          if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+            throw ctx.fail('not_found', `Gene ID "${input.id}" not found in Ensembl.`, undefined, {
+              cause: err,
+            });
           }
           throw err;
         });
-      return { gene };
+      if (found.kind === 'gene') return { gene: found.gene };
+      const { objectType, parentId } = found;
+      const hint = wrongObjectHint(id, found);
+      throw ctx.fail('wrong_object_type', wrongObjectMessage(id, found), {
+        objectType,
+        ...(parentId && { parentId }),
+        ...(hint && { recovery: { hint } }),
+      });
     }
 
     throw ctx.fail('no_input', 'Provide symbol (with species), id, ids, or symbols.');

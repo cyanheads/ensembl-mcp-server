@@ -4,6 +4,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { ensemblLookupGene } from '@/mcp-server/tools/definitions/lookup-gene.tool.js';
@@ -92,7 +93,7 @@ describe('ensemblLookupGene', () => {
   });
 
   it('resolves a gene by stable ID', async () => {
-    mockLookupGeneById.mockResolvedValueOnce(brca2Gene);
+    mockLookupGeneById.mockResolvedValueOnce({ kind: 'gene', gene: brca2Gene });
     const ctx = createMockContext({ errors: ensemblLookupGene.errors });
     const input = ensemblLookupGene.input.parse({ id: 'ENSG00000139618' });
     const result = await ensemblLookupGene.handler(input, ctx);
@@ -205,6 +206,38 @@ describe('ensemblLookupGene', () => {
       '- **ENSG99999999999** (not_found): ID ENSG99999999999 not found in Ensembl.',
     );
     expect(text).toContain(notFoundRecovery);
+  });
+
+  it('formats batch wrong_object_type failures and per-type recoveries cleanly', () => {
+    const translationRecovery =
+      'Look up its parent transcript with ensembl_lookup_gene (id ENST00000335295), or fetch the protein sequence with ensembl_get_sequence (id ENSP00000333994, type "protein").';
+    const exonRecovery = 'Fetch the exon sequence with ensembl_get_sequence (id ENSE00001829867).';
+    const blocks = ensemblLookupGene.format!({
+      batch: {
+        omitted: [],
+        succeeded: [{ query: 'ENSG00000139618', ...brca2Gene }],
+        failed: [
+          {
+            query: 'ENSP00000333994',
+            reason: 'wrong_object_type',
+            error:
+              'ENSP00000333994 is not a gene or transcript: its Ensembl object_type is Translation. Its parent is ENST00000335295.',
+            recovery: translationRecovery,
+          },
+          {
+            query: 'ENSE00001829867',
+            reason: 'wrong_object_type',
+            error: 'ENSE00001829867 is not a gene or transcript: its Ensembl object_type is Exon.',
+            recovery: exonRecovery,
+          },
+        ],
+      },
+    });
+    const text = (blocks[0] as { type: 'text'; text: string }).text;
+    expect(text).toContain('- **ENSP00000333994** (wrong_object_type):');
+    expect(text).toContain('- **ENSE00001829867** (wrong_object_type):');
+    expect(text).toContain(translationRecovery);
+    expect(text).toContain(exonRecovery);
   });
 
   it('formats each failed item and each distinct recovery once (issue #18)', () => {
@@ -324,4 +357,24 @@ describe('ensemblLookupGene upstream-message classification cost (issues #18, #2
       expect(large).toBeLessThan(200_000);
     },
   );
+});
+
+describe('ensemblLookupGene single id classifies not_found by McpError code (issue #67)', () => {
+  it('maps a NotFound error whose message never says "not found" to not_found', async () => {
+    mockLookupGeneById.mockRejectedValueOnce(notFound('ENSG00000000000 does not exist'));
+    const ctx = createMockContext({ errors: ensemblLookupGene.errors });
+    const input = ensemblLookupGene.input.parse({ id: 'ENSG00000000000' });
+    await expect(ensemblLookupGene.handler(input, ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'not_found' },
+    });
+  });
+
+  it('passes a non-NotFound error through unchanged even when its message says "not found"', async () => {
+    const outage = serviceUnavailable('Ensembl lookup backend not found; retry shortly.');
+    mockLookupGeneById.mockRejectedValueOnce(outage);
+    const ctx = createMockContext({ errors: ensemblLookupGene.errors });
+    const input = ensemblLookupGene.input.parse({ id: 'ENSG00000139618' });
+    await expect(ensemblLookupGene.handler(input, ctx)).rejects.toBe(outage);
+  });
 });

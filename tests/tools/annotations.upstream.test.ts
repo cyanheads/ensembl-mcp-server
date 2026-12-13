@@ -218,15 +218,117 @@ describe('VEP annotation preservation', () => {
       { allele_string: 'TA/-/T', clin_sig_allele: 'T:benign;:pathogenic;:risk_factor' },
       { T: ['benign'], '-': ['pathogenic', 'risk_factor'] },
     ],
-    // rs113993960 (CFTR F508del) as VEP reports it: its alleles list no "-", so the key stays unread.
+    // rs113993960 (CFTR F508del) as VEP reports it: single-base left-anchored deletion (issue #70).
     [
-      'empty-key terms on a record whose alleles list no "-"',
+      'a single-base anchored deletion (rs113993960, TCTT/T/TCTTCTT)',
       {
         id: 'rs113993960',
         allele_string: 'TCTT/T/TCTTCTT',
         clin_sig_ref_allele: 'CTT',
         clin_sig_allele: ':risk_factor;:pathogenic;:drug_response;:likely_pathogenic',
       },
+      { '-': ['risk_factor', 'pathogenic', 'drug_response', 'likely_pathogenic'] },
+    ],
+    // rs80338939 (GJB2 c.35delG) as VEP reports it: 5-base left-anchored deletion (issue #70).
+    [
+      'a multi-base anchored deletion (rs80338939, CCCCCC/CCCCC/CCCCCCC)',
+      {
+        id: 'rs80338939',
+        allele_string: 'CCCCCC/CCCCC/CCCCCCC',
+        clin_sig_ref_allele: 'C',
+        clin_sig_allele: ':pathogenic',
+      },
+      { '-': ['pathogenic'] },
+    ],
+    // rs80357914 (BRCA1 185delAG) as VEP reports it: explicit non-empty allele key stays unchanged.
+    [
+      'an anchored deletion record whose clin_sig_allele carries an explicit key (rs80357914)',
+      {
+        id: 'rs80357914',
+        allele_string: 'CTCT/CT/CTCTCT',
+        clin_sig_ref_allele: 'CT',
+        clin_sig_allele: 'CTCTCT:pathogenic',
+      },
+      { CTCTCT: ['pathogenic'] },
+    ],
+    [
+      'a right-anchored deletion (TCAG/G)',
+      { allele_string: 'TCAG/G', clin_sig_allele: ':pathogenic' },
+      { '-': ['pathogenic'] },
+    ],
+    [
+      'a multi-base right-anchored deletion (TTCG/CG)',
+      { allele_string: 'TTCG/CG', clin_sig_allele: ':likely_pathogenic' },
+      { '-': ['likely_pathogenic'] },
+    ],
+    [
+      'a two-sided anchored deletion (ATCGA/AA)',
+      { allele_string: 'ATCGA/AA', clin_sig_allele: ':pathogenic' },
+      { '-': ['pathogenic'] },
+    ],
+    [
+      'a multi-base two-sided anchored deletion (ATGCCG/ATG)',
+      { allele_string: 'ATGCCG/ATG', clin_sig_allele: ':pathogenic' },
+      { '-': ['pathogenic'] },
+    ],
+    [
+      'a multi-allelic SNP + anchored deletion locus (TCTT/GCTT/T)',
+      { allele_string: 'TCTT/GCTT/T', clin_sig_allele: 'GCTT:benign;:pathogenic' },
+      { GCTT: ['benign'], '-': ['pathogenic'] },
+    ],
+    [
+      'a mixed-case anchored deletion (tctt/T)',
+      { allele_string: 'tctt/T', clin_sig_allele: ':pathogenic' },
+      { '-': ['pathogenic'] },
+    ],
+    [
+      'malformed segments dropped while keeping an anchored deletion key',
+      {
+        allele_string: 'TCTT/T',
+        clin_sig_allele: 'missing;A:;:pathogenic;A:other:extra',
+      },
+      { '-': ['pathogenic'] },
+    ],
+    // Unanchored insertion (-/G, live in rs80357906): "-" at ref index 0 is never a deletion alt.
+    [
+      'no empty-key attribution on an unanchored insertion (-/G)',
+      { id: 'rs80357906', allele_string: '-/G', clin_sig_allele: ':pathogenic' },
+      undefined,
+    ],
+    // Anchored insertion (T/TT, live in rs80357783): alt is longer than ref.
+    [
+      'no empty-key attribution on an anchored insertion (T/TT)',
+      { id: 'rs80357783', allele_string: 'T/TT', clin_sig_allele: ':pathogenic' },
+      undefined,
+    ],
+    [
+      'no empty-key attribution on a delins (ACG/AT)',
+      { allele_string: 'ACG/AT', clin_sig_allele: ':pathogenic' },
+      undefined,
+    ],
+    [
+      'no empty-key attribution on an interior non-anchored substring (ACGT/CG)',
+      { allele_string: 'ACGT/CG', clin_sig_allele: ':pathogenic' },
+      undefined,
+    ],
+    [
+      'no empty-key attribution on an SNV (T/A/C/G)',
+      { allele_string: 'T/A/C/G', clin_sig_allele: ':pathogenic' },
+      undefined,
+    ],
+    [
+      'no empty-key attribution on a single-token "-" without an alternate',
+      { allele_string: '-', clin_sig_allele: ':pathogenic' },
+      undefined,
+    ],
+    [
+      'no empty-key attribution on a trailing empty alternate (T/)',
+      { allele_string: 'T/', clin_sig_allele: ':pathogenic' },
+      undefined,
+    ],
+    [
+      'no empty-key attribution when allele_string is missing',
+      { clin_sig_allele: ':pathogenic' },
       undefined,
     ],
   ])('attributes %s', async (_label, colocated, byAllele) => {
@@ -241,16 +343,80 @@ describe('VEP annotation preservation', () => {
     expect(result.isError).toBeUndefined();
     const cv = (
       result.structuredContent as {
-        results: { colocatedVariants: { clinicalSignificanceByAllele?: object }[] }[];
+        results: {
+          colocatedVariants: { clinicalSignificanceByAllele?: Record<string, string[]> }[];
+        }[];
       }
     ).results[0]!.colocatedVariants[0]!;
     expect(cv.clinicalSignificanceByAllele).toEqual(byAllele);
     const text = readMarkdownText(
       (result.content as { type: string; text: string }[]).map((block) => block.text).join('\n'),
     );
-    if (byAllele) expect(text).toContain(`| -: ${byAllele['-'].join(', ')}`);
-    else expect(text).not.toContain('| -: ');
+    if (byAllele) {
+      for (const [allele, terms] of Object.entries(byAllele)) {
+        expect(text).toContain(`| ${allele}: ${terms.join(', ')}`);
+      }
+    } else {
+      expect(text).not.toContain('| -: ');
+    }
   });
+
+  it('checks anchored deletion alleles in linear time (issue #70)', async () => {
+    const BASE = 5_000;
+    const shapes: [string, (n: number) => string][] = [
+      [
+        'long matching ref and shorter anchored deletion alt',
+        (n) => `${'A'.repeat(n)}/${'A'.repeat(n - 1)}`,
+      ],
+      [
+        'long non-matching delins (worst-case prefix+suffix scan)',
+        (n) =>
+          `${'A'.repeat(n / 2)}C${'T'.repeat(n / 2)}/${'A'.repeat(n / 2 - 1)}G${'T'.repeat(n / 2 - 1)}`,
+      ],
+      ['many short non-deletion alternates', (n) => `ACGT/${'TG/'.repeat(n / 3)}TG`],
+      [
+        'long non-nucleotide allele_string with line breaks',
+        (n) => `${'§1 x'.repeat(n / 4)}\ny/${'  \r\n'.repeat(n / 4)}`,
+      ],
+    ];
+    const perCallMicros = async (alleleString: string, size: number) => {
+      const reps = Math.max(1, Math.round((BASE * 64) / size));
+      const body = JSON.stringify([
+        {
+          colocated_variants: [
+            { id: 'rs1', strand: 1, allele_string: alleleString, clin_sig_allele: ':pathogenic' },
+          ],
+        },
+      ]);
+      http.route({
+        match: () => true,
+        respond: () => new Response(body, { headers: { 'content-type': 'application/json' } }),
+      });
+      const start = process.threadCpuUsage();
+      for (let i = 0; i < reps; i++) {
+        const result = await runToolContract(ensemblPredictVariant, { variant: 'rs1' });
+        expect(result.isError).toBeUndefined();
+      }
+      const used = process.threadCpuUsage(start);
+      return (used.user + used.system) / reps;
+    };
+
+    for (const [_label, build] of shapes) {
+      await perCallMicros(build(BASE), BASE); // warm-up
+      let leastLargest = Number.POSITIVE_INFINITY;
+      for (let size = BASE * 2; size <= BASE * 64; size *= 2) {
+        let growth = Number.POSITIVE_INFINITY;
+        for (let rep = 0; rep < 5; rep++) {
+          const small = await perCallMicros(build(BASE), BASE);
+          const large = await perCallMicros(build(size), size);
+          growth = Math.min(growth, large / Math.max(small, 1));
+          if (size === BASE * 64) leastLargest = Math.min(leastLargest, large);
+        }
+        expect(growth).toBeLessThan(4 * (size / BASE));
+      }
+      expect(leastLargest).toBeLessThan(250_000);
+    }
+  }, 0);
 
   it('renders SIFT and PolyPhen scores exactly as stored', async () => {
     http.route({
@@ -390,7 +556,7 @@ describe('lookup identity annotations', () => {
       mane: '1',
     });
   });
-  it.each(['Transcript', 'Translation', 'Exon', 'Gene', undefined])(
+  it.each(['Transcript', 'Gene', undefined])(
     'labels Parent as gene only for Transcript objects (%s)',
     async (object_type) => {
       http.route({
@@ -405,6 +571,24 @@ describe('lookup identity annotations', () => {
         expect(output.gene).toHaveProperty('parentGeneId', 'ENSG00000139618');
         expect(JSON.stringify(result.content)).toContain('**Parent gene:** ENSG00000139618');
       } else expect(output.gene).not.toHaveProperty('parentGeneId');
+    },
+  );
+  it.each(['Translation', 'Exon'])(
+    'rejects non-gene, non-transcript objects with wrong_object_type (%s)',
+    async (object_type) => {
+      http.route({
+        match: () => true,
+        respond: () =>
+          Response.json({ id: 'ENSP00000333994', Parent: 'ENST00000335295', object_type }),
+      });
+      const result = await runToolContract(ensemblLookupGene, { id: 'ENSP00000333994' });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32007,
+          data: { reason: 'wrong_object_type', objectType: object_type },
+        },
+      });
     },
   );
   it.each([undefined, [], [{ type: 'MANE_Plus_Clinical', refseq_match: 'NM_other' }]])(

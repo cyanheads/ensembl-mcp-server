@@ -5,7 +5,7 @@
  */
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import { McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   createInMemoryStorage,
   createMockContext,
@@ -575,7 +575,10 @@ describe('EnsemblService', () => {
         .mockResolvedValueOnce(jsonResponse({ id: 'ENSG00000139618', display_name: 'BRCA2' }));
       const { value, error } = await settle(lookup());
       expect(error).toBeUndefined();
-      expect(value).toMatchObject({ id: 'ENSG00000139618', displayName: 'BRCA2' });
+      expect(value).toMatchObject({
+        kind: 'gene',
+        gene: { id: 'ENSG00000139618', displayName: 'BRCA2' },
+      });
       expect(mockFetch).toHaveBeenCalledTimes(2);
     });
 
@@ -789,7 +792,7 @@ describe('EnsemblService', () => {
       await vi.advanceTimersByTimeAsync(ENSEMBL_ATTEMPT_TIMEOUT_MS + FIRST_BACKOFF_MAX);
       await done;
       expect(state.error).toBeUndefined();
-      expect(state.value).toMatchObject({ displayName: 'BRCA2' });
+      expect(state.value).toMatchObject({ kind: 'gene', gene: { displayName: 'BRCA2' } });
       expect(mockFetch).toHaveBeenCalledTimes(2);
     });
 
@@ -800,7 +803,7 @@ describe('EnsemblService', () => {
       const { state, done } = track(lookup());
       await vi.advanceTimersByTimeAsync(0);
       await done;
-      expect(state.value).toMatchObject({ displayName: 'BRCA2' });
+      expect(state.value).toMatchObject({ kind: 'gene', gene: { displayName: 'BRCA2' } });
       expect(state.settledAt).toBe(0);
       expect(mockFetch).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);
@@ -1258,8 +1261,13 @@ describe('EnsemblService', () => {
         'ENSG00000139618.19',
         'ENSG00000139618',
         'ENSG00000139618.3',
+        'AT3G52430.1',
       ]);
-      expect(result.get('ENSG00000139618.3')).toMatchObject({ id: 'ENSG00000139618' });
+      expect(result.get('ENSG00000139618.3')).toMatchObject({
+        kind: 'gene',
+        gene: { id: 'ENSG00000139618' },
+      });
+      expect(result.get('AT3G52430.1')).toEqual({ kind: 'not_found' });
     });
 
     describe('version-suffix pattern cost over a caller-sized ID (timing)', () => {
@@ -1655,8 +1663,8 @@ describe('EnsemblService', () => {
       ['X..', 'X.'],
     ])('maps canonical_transcript %j to %j', async (canonical_transcript, expected) => {
       mockFetch.mockResolvedValueOnce(jsonResponse({ id: 'G', canonical_transcript }));
-      const gene = await getEnsemblService().lookupGeneById('G', false, createMockContext());
-      expect(gene.canonicalTranscript).toBe(expected);
+      const found = await getEnsemblService().lookupGeneById('G', false, createMockContext());
+      expect(found).toMatchObject({ kind: 'gene', gene: { canonicalTranscript: expected } });
     });
   });
 
@@ -1889,6 +1897,111 @@ describe('EnsemblService', () => {
       await expect(
         getEnsemblService().checkMitochondrionAlias('not_a_species', 'chrM', createMockContext()),
       ).rejects.toThrow("Can not find internal name for species 'not_a_species'");
+    });
+  });
+
+  describe('lookupGeneById and lookupGenesBatch object types (issue #67)', () => {
+    const EXPAND_REFUSAL = { error: 'Expand option only available for Genes and Transcripts' };
+
+    it('keeps the expand refusal when the unexpanded follow-up omits object_type', async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse(EXPAND_REFUSAL, 400))
+        .mockResolvedValueOnce(jsonResponse({ id: 'ENSP00000333994', Parent: 'ENST00000335295' }));
+      await expect(
+        getEnsemblService().lookupGeneById('ENSP00000333994', true, createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: EXPAND_REFUSAL.error,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('passes a non-expand 400 on lookupGeneById through without a second request', async () => {
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({ error: 'Cannot expand this record today' }, 400),
+      );
+      await expect(
+        getEnsemblService().lookupGeneById('ENSG00000244734', true, createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: 'Cannot expand this record today',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('propagates errors and caller cancellation on lookupGeneById unexpanded follow-up', async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse(EXPAND_REFUSAL, 400))
+        .mockResolvedValueOnce(jsonResponse({ error: 'Lookup refused' }, 400));
+      await expect(
+        getEnsemblService().lookupGeneById('ENSP00000333994', true, createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: 'Lookup refused',
+      });
+
+      const controller = new AbortController();
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse(EXPAND_REFUSAL, 400))
+        .mockImplementationOnce(() => {
+          controller.abort();
+          return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      await expect(
+        getEnsemblService().lookupGeneById(
+          'ENSP00000333994',
+          true,
+          createMockContext({ signal: controller.signal }),
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('returns an empty Map with zero requests for lookupGenesBatch([])', async () => {
+      const result = await getEnsemblService().lookupGenesBatch([], false, createMockContext());
+      expect(result.size).toBe(0);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('guards prototype keys in both primary and secondary lookupGenesBatch responses', async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({})).mockResolvedValueOnce(jsonResponse({}));
+      const result = await getEnsemblService().lookupGenesBatch(
+        ['constructor', 'toString'],
+        true,
+        createMockContext(),
+      );
+      expect(result.get('constructor')).toEqual({ kind: 'not_found' });
+      expect(result.get('toString')).toEqual({ kind: 'not_found' });
+    });
+
+    it('deduplicates versioned non-expandable IDs in the secondary POST and attributes both spellings', async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ ENSP00000333994: null }))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            ENSP00000333994: {
+              id: 'ENSP00000333994',
+              object_type: 'Translation',
+              Parent: 'ENST00000335295',
+            },
+          }),
+        );
+      const result = await getEnsemblService().lookupGenesBatch(
+        ['ENSP00000333994.3', 'ENSP00000333994'],
+        true,
+        createMockContext(),
+      );
+      const secondBody = JSON.parse((mockFetch.mock.calls[1]![1] as RequestInit).body as string);
+      expect(secondBody).toEqual({ ids: ['ENSP00000333994'] });
+      expect(result.get('ENSP00000333994.3')).toEqual({
+        kind: 'other',
+        objectType: 'Translation',
+        parentId: 'ENST00000335295',
+      });
+      expect(result.get('ENSP00000333994')).toEqual({
+        kind: 'other',
+        objectType: 'Translation',
+        parentId: 'ENST00000335295',
+      });
     });
   });
 });

@@ -176,6 +176,16 @@ function contentText(result: ToolContractResult): string {
 const recoveryOf = (reason: string) =>
   ensemblLookupGene.errors!.find((e) => e.reason === reason)!.recovery;
 
+/** Runs a call to completion under fake timers, stepping through every retry backoff. */
+async function settle(run: Promise<ToolContractResult>): Promise<ToolContractResult> {
+  let done = false;
+  const tracked = run.finally(() => {
+    done = true;
+  });
+  while (!done) await vi.advanceTimersByTimeAsync(250);
+  return tracked;
+}
+
 describe('bounded batch partitions (issue #50)', () => {
   it.each([20, 21, 1000])(
     'partitions exactly %i distinct submitted queries in both modes',
@@ -670,16 +680,6 @@ describe('ensembl_lookup_gene symbols batch when Ensembl does not answer an alia
     vi.useRealTimers();
   });
 
-  /** Runs a call to completion, stepping the fake clock through every retry backoff. */
-  async function settle(run: Promise<ToolContractResult>): Promise<ToolContractResult> {
-    let done = false;
-    const tracked = run.finally(() => {
-      done = true;
-    });
-    while (!done) await vi.advanceTimersByTimeAsync(250);
-    return tracked;
-  }
-
   type Batch = { succeeded: Record<string, unknown>[]; failed: Record<string, unknown>[] };
   const batchOf = (result: ToolContractResult) =>
     (result.structuredContent as { batch: Batch }).batch;
@@ -882,5 +882,682 @@ describe('ensembl_lookup_gene versioned stable IDs (issue #41)', () => {
     expect(ids.description).toContain('version suffix');
     expect(ids.description).toContain('as submitted');
     expect(recoveryOf('not_found')).not.toContain('omitting the version');
+  });
+});
+
+describe('ensembl_lookup_gene object type (issue #67)', () => {
+  const EXPAND_REFUSAL = { error: 'Expand option only available for Genes and Transcripts' };
+
+  /** Real `/lookup/id` response shapes captured from rest.ensembl.org across species and object types. */
+  const OBJECTS = new Map<string, Record<string, unknown>>([
+    [
+      'ENSG00000244734',
+      {
+        id: 'ENSG00000244734',
+        object_type: 'Gene',
+        display_name: 'HBB',
+        canonical_transcript: 'ENST00000335295.4',
+        species: 'homo_sapiens',
+        biotype: 'protein_coding',
+        seq_region_name: '11',
+        start: 5225464,
+        end: 5229395,
+        strand: -1,
+        assembly_name: 'GRCh38',
+        Transcript: [
+          {
+            id: 'ENST00000335295',
+            object_type: 'Transcript',
+            Parent: 'ENSG00000244734',
+            display_name: 'HBB-201',
+            is_canonical: 1,
+            MANE: [{ type: 'MANE_Select', refseq_match: 'NM_000518.5' }],
+          },
+        ],
+      },
+    ],
+    [
+      'ENST00000335295',
+      {
+        id: 'ENST00000335295',
+        object_type: 'Transcript',
+        Parent: 'ENSG00000244734',
+        display_name: 'HBB-201',
+        species: 'homo_sapiens',
+        biotype: 'protein_coding',
+        seq_region_name: '11',
+        start: 5225464,
+        end: 5227071,
+        strand: -1,
+        assembly_name: 'GRCh38',
+        is_canonical: 1,
+        length: 628,
+      },
+    ],
+    [
+      'AT1G01010.1',
+      {
+        id: 'AT1G01010.1',
+        object_type: 'Transcript',
+        Parent: 'AT1G01010',
+        display_name: 'NAC001-201',
+        species: 'arabidopsis_thaliana',
+        biotype: 'protein_coding',
+        seq_region_name: '1',
+        start: 3631,
+        end: 5899,
+        strand: 1,
+        assembly_name: 'TAIR10',
+        is_canonical: 1,
+      },
+    ],
+    [
+      'YFL039C',
+      {
+        id: 'YFL039C',
+        object_type: 'Gene',
+        display_name: 'ACT1',
+        canonical_transcript: 'YFL039C_mRNA.',
+        species: 'saccharomyces_cerevisiae',
+        biotype: 'protein_coding',
+        seq_region_name: 'VI',
+        start: 53260,
+        end: 54696,
+        strand: -1,
+        assembly_name: 'R64-1-1',
+      },
+    ],
+    [
+      'LRG_1t1',
+      {
+        id: 'LRG_1t1',
+        object_type: 'Transcript',
+        Parent: 'LRG_1',
+        species: 'homo_sapiens',
+        biotype: 'LRG_gene',
+        seq_region_name: 'LRG_1',
+        start: 5001,
+        end: 22544,
+        strand: 1,
+        is_canonical: 1,
+      },
+    ],
+    [
+      'ENSG00000141510',
+      {
+        id: 'ENSG00000141510',
+        display_name: 'TP53',
+        species: 'homo_sapiens',
+        seq_region_name: '17',
+      },
+    ],
+    [
+      'ENSP00000333994',
+      {
+        id: 'ENSP00000333994',
+        object_type: 'Translation',
+        Parent: 'ENST00000335295',
+        species: 'homo_sapiens',
+        start: 5225598,
+        end: 5227021,
+        length: 147,
+        version: 3,
+      },
+    ],
+    [
+      'ENSP_ORPHAN',
+      {
+        id: 'ENSP_ORPHAN',
+        object_type: 'Translation',
+        species: 'homo_sapiens',
+        start: 100,
+        end: 200,
+        length: 33,
+      },
+    ],
+    [
+      'ENSE00001829867',
+      {
+        id: 'ENSE00001829867',
+        object_type: 'Exon',
+        species: 'homo_sapiens',
+        seq_region_name: '11',
+        start: 5226930,
+        end: 5227071,
+        strand: -1,
+        assembly_name: 'GRCh38',
+      },
+    ],
+    [
+      'ENSMUSP00000104298',
+      {
+        id: 'ENSMUSP00000104298',
+        object_type: 'Translation',
+        Parent: 'ENSMUST00000108658',
+        species: 'mus_musculus',
+        start: 69477717,
+        end: 69482257,
+        length: 390,
+      },
+    ],
+    [
+      'ENSMUSE00002201586',
+      {
+        id: 'ENSMUSE00002201586',
+        object_type: 'Exon',
+        species: 'mus_musculus',
+        seq_region_name: '11',
+        start: 69471109,
+        end: 69471341,
+        strand: 1,
+        assembly_name: 'GRCm39',
+      },
+    ],
+    [
+      'FBpp0311818',
+      {
+        id: 'FBpp0311818',
+        object_type: 'Translation',
+        Parent: 'FBtr0345894',
+        species: 'drosophila_melanogaster',
+        start: 5902698,
+        end: 5903828,
+        length: 376,
+      },
+    ],
+    [
+      'FBtr0345894-E1',
+      {
+        id: 'FBtr0345894-E1',
+        object_type: 'Exon',
+        species: 'drosophila_melanogaster',
+        seq_region_name: 'X',
+        start: 5900861,
+        end: 5901013,
+        strand: 1,
+        assembly_name: 'BDGP6.54',
+      },
+    ],
+    [
+      'LRG_1p1',
+      {
+        id: 'LRG_1p1',
+        object_type: 'Translation',
+        Parent: 'LRG_1t1',
+        species: 'homo_sapiens',
+        start: 5127,
+        end: 21138,
+        length: 1464,
+      },
+    ],
+    [
+      'ENSR00000000001',
+      {
+        id: 'ENSR00000000001',
+        object_type: 'RegulatoryFeature',
+        species: 'homo_sapiens',
+      },
+    ],
+  ]);
+
+  const NON_EXPANDABLE = new Set(['Translation', 'Exon']);
+
+  /** Ensembl `/lookup/id` fake reproducing GET expand refusals and POST expand null coercion. */
+  async function lookupIdFake(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    if (parts[0] === 'lookup' && parts[1] === 'id') {
+      const expanded = url.searchParams.get('expand') === '1';
+      if (request.method === 'POST') {
+        const { ids } = (await request.json()) as { ids: string[] };
+        const out: Record<string, Record<string, unknown> | null> = {};
+        for (const id of ids) {
+          const rec = OBJECTS.get(id);
+          if (!rec || (expanded && NON_EXPANDABLE.has(String(rec.object_type)))) {
+            out[id] = null;
+          } else {
+            out[id] = rec;
+          }
+        }
+        return Response.json(out);
+      }
+      const key = parts[2]!;
+      const rec = OBJECTS.get(key);
+      if (!rec) return Response.json({ error: `ID '${key}' not found` }, { status: 400 });
+      if (expanded && NON_EXPANDABLE.has(String(rec.object_type))) {
+        return Response.json(EXPAND_REFUSAL, { status: 400 });
+      }
+      return Response.json(rec);
+    }
+    if (parts[0] === 'lookup' && parts[1] === 'symbol') {
+      return Response.json(
+        { error: `No valid lookup found for symbol ${parts[3]}` },
+        { status: 400 },
+      );
+    }
+    if (parts[0] === 'xrefs' && parts[1] === 'symbol') {
+      if (parts[3] === 'MIXED_ALIAS') {
+        return Response.json([
+          { id: 'ENSG00000244734', type: 'gene' },
+          { id: 'ENSP00000333994', type: 'gene' },
+        ]);
+      }
+      return Response.json([]);
+    }
+    return ensembl(request);
+  }
+
+  beforeEach(() => {
+    http.reset();
+    http.route({ match: () => true, respond: lookupIdFake });
+  });
+
+  // Characterization: accepted Gene, Transcript, and untyped records continue succeeding in 1 request.
+  it.each([
+    { id: 'ENSG00000244734', displayName: 'HBB', parentGeneId: undefined },
+    { id: 'ENST00000335295', displayName: 'HBB-201', parentGeneId: 'ENSG00000244734' },
+    { id: 'AT1G01010.1', displayName: 'NAC001-201', parentGeneId: 'AT1G01010' },
+    { id: 'YFL039C', displayName: 'ACT1', parentGeneId: undefined },
+    { id: 'LRG_1t1', displayName: undefined, parentGeneId: 'LRG_1' },
+    { id: 'ENSG00000141510', displayName: 'TP53', parentGeneId: undefined },
+  ])(
+    'accepts $id (Gene, Transcript, or omitted object_type) in 1 request',
+    async ({ id, displayName, parentGeneId }) => {
+      for (const expand_transcripts of [false, true]) {
+        const before = http.calls.length;
+        const result = await runToolContract(ensemblLookupGene, { id, expand_transcripts });
+        expect(result.isError).toBeUndefined();
+        expect(result.structuredContent).toMatchObject({
+          gene: {
+            id,
+            ...(displayName && { displayName }),
+            ...(parentGeneId && { parentGeneId }),
+          },
+        });
+        expect(http.calls.slice(before)).toHaveLength(1);
+      }
+    },
+  );
+
+  it.each([
+    ['empty string', ''],
+    ['null', null],
+  ])(
+    'treats %s object_type as omitted rather than wrong_object_type',
+    async (_label, objectType) => {
+      http.reset();
+      http.route({
+        match: () => true,
+        respond: () =>
+          Response.json({
+            id: 'ENSG_BLANK_TYPE',
+            object_type: objectType,
+            display_name: 'BLANK_TYPE',
+            species: 'homo_sapiens',
+          }),
+      });
+      const result = await runToolContract(ensemblLookupGene, { id: 'ENSG_BLANK_TYPE' });
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toMatchObject({
+        gene: { id: 'ENSG_BLANK_TYPE', displayName: 'BLANK_TYPE' },
+      });
+    },
+  );
+
+  it.each([
+    {
+      id: 'ENSP00000333994',
+      objectType: 'Translation',
+      parentId: 'ENST00000335295',
+      hintContains: ['ensembl_lookup_gene', 'ENST00000335295', 'ensembl_get_sequence', 'protein'],
+    },
+    {
+      id: 'ENSP_ORPHAN',
+      objectType: 'Translation',
+      parentId: undefined,
+      hintContains: ['ensembl_get_sequence', 'ENSP_ORPHAN', 'protein'],
+    },
+    {
+      id: 'ENSE00001829867',
+      objectType: 'Exon',
+      parentId: undefined,
+      hintContains: ['ensembl_get_sequence', 'ENSE00001829867'],
+    },
+    {
+      id: 'ENSMUSP00000104298',
+      objectType: 'Translation',
+      parentId: 'ENSMUST00000108658',
+      hintContains: ['ensembl_lookup_gene', 'ENSMUST00000108658', 'ensembl_get_sequence'],
+    },
+    {
+      id: 'ENSMUSE00002201586',
+      objectType: 'Exon',
+      parentId: undefined,
+      hintContains: ['ensembl_get_sequence', 'ENSMUSE00002201586'],
+    },
+    {
+      id: 'FBpp0311818',
+      objectType: 'Translation',
+      parentId: 'FBtr0345894',
+      hintContains: ['ensembl_lookup_gene', 'FBtr0345894', 'ensembl_get_sequence'],
+    },
+    {
+      id: 'FBtr0345894-E1',
+      objectType: 'Exon',
+      parentId: undefined,
+      hintContains: ['ensembl_get_sequence', 'FBtr0345894-E1'],
+    },
+    {
+      id: 'LRG_1p1',
+      objectType: 'Translation',
+      parentId: 'LRG_1t1',
+      hintContains: ['ensembl_lookup_gene', 'LRG_1t1', 'ensembl_get_sequence'],
+    },
+  ])(
+    'rejects single $id ($objectType) as wrong_object_type (unexpanded=1 req, expanded=2 reqs)',
+    async ({ id, objectType, parentId, hintContains }) => {
+      for (const expand_transcripts of [false, true]) {
+        const before = http.calls.length;
+        const result = await runToolContract(ensemblLookupGene, { id, expand_transcripts });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32007,
+            data: {
+              reason: 'wrong_object_type',
+              objectType,
+              ...(parentId ? { parentId } : {}),
+            },
+          },
+        });
+        const data = (result.structuredContent as { error: { data: Record<string, unknown> } })
+          .error.data;
+        if (!parentId) expect(data).not.toHaveProperty('parentId');
+        const hint = (data.recovery as { hint: string }).hint;
+        for (const token of hintContains) expect(hint).toContain(token);
+
+        const text = contentText(result);
+        expect(text).toContain(id);
+        expect(text).toContain(objectType);
+        expect(text).toContain(`Recovery: ${hint}`);
+        expect(text).toContain('(reason wrong_object_type)');
+
+        const calls = http.calls.slice(before).map((c) => c.request.url);
+        expect(calls).toHaveLength(expand_transcripts ? 2 : 1);
+      }
+    },
+  );
+
+  it('rejects an unknown object_type with the declared wrong_object_type contract recovery', async () => {
+    const result = await runToolContract(ensemblLookupGene, { id: 'ENSR00000000001' });
+    expect(result.isError).toBe(true);
+    const declared = recoveryOf('wrong_object_type');
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: {
+          reason: 'wrong_object_type',
+          objectType: 'RegulatoryFeature',
+          recovery: { hint: declared },
+        },
+      },
+    });
+    expect(contentText(result)).toContain(`Recovery: ${declared}`);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('rejects non-gene/non-transcript IDs in unexpanded batch in 1 request', async () => {
+    const result = await runToolContract(ensemblLookupGene, {
+      ids: [
+        'ENSG00000244734',
+        'ENST00000335295',
+        'ENSP00000333994.3',
+        'ENSE00001829867',
+        'ENSMUSP00000104298',
+        'ENSMUSE00002201586',
+        'FBpp0311818',
+        'FBtr0345894-E1',
+        'LRG_1p1',
+        'ENSR00000000001',
+        'ENSG00000000000',
+      ],
+    });
+    expect(result.isError).toBeUndefined();
+    const { succeeded, failed } = (
+      result.structuredContent as {
+        batch: {
+          succeeded: Array<{ query: string; id: string; parentGeneId?: string }>;
+          failed: Array<{ query: string; reason: string; error: string; recovery: string }>;
+        };
+      }
+    ).batch;
+    expect(succeeded.map((s) => [s.query, s.id, s.parentGeneId])).toEqual([
+      ['ENSG00000244734', 'ENSG00000244734', undefined],
+      ['ENST00000335295', 'ENST00000335295', 'ENSG00000244734'],
+    ]);
+    expect(failed.map((f) => [f.query, f.reason])).toEqual([
+      ['ENSP00000333994.3', 'wrong_object_type'],
+      ['ENSE00001829867', 'wrong_object_type'],
+      ['ENSMUSP00000104298', 'wrong_object_type'],
+      ['ENSMUSE00002201586', 'wrong_object_type'],
+      ['FBpp0311818', 'wrong_object_type'],
+      ['FBtr0345894-E1', 'wrong_object_type'],
+      ['LRG_1p1', 'wrong_object_type'],
+      ['ENSR00000000001', 'wrong_object_type'],
+      ['ENSG00000000000', 'not_found'],
+    ]);
+    expect(failed[0]!.error).toContain('ENSP00000333994.3');
+    expect(failed[0]!.error).toContain('Translation');
+    expect(failed[0]!.recovery).toContain('ENST00000335295');
+    expect(failed[1]!.error).toContain('Exon');
+    expect(failed[1]!.recovery).toContain('ensembl_get_sequence');
+    expect(failed[7]!.recovery).toBe(recoveryOf('wrong_object_type'));
+    expect(http.calls).toHaveLength(1);
+
+    const text = contentText(result);
+    expect(text).toContain('- **ENSP00000333994.3** (wrong_object_type):');
+    expect(text).toContain('- **ENSE00001829867** (wrong_object_type):');
+    expect(text).toContain('- **ENSG00000000000** (not_found):');
+    expect(text).toContain(failed[0]!.recovery);
+  });
+
+  it('separates wrong_object_type from not_found on expanded batch with 1 secondary POST on null IDs only', async () => {
+    const result = await runToolContract(ensemblLookupGene, {
+      ids: ['ENSG00000244734', 'ENSP00000333994', 'ENSE00001829867', 'ENSG00000000000'],
+      expand_transcripts: true,
+    });
+    expect(result.isError).toBeUndefined();
+    const { succeeded, failed } = (
+      result.structuredContent as {
+        batch: {
+          succeeded: Array<{ query: string; id: string; transcripts?: unknown[] }>;
+          failed: Array<{ query: string; reason: string; error: string; recovery: string }>;
+        };
+      }
+    ).batch;
+    expect(succeeded).toHaveLength(1);
+    expect(succeeded[0]!.id).toBe('ENSG00000244734');
+    expect(succeeded[0]!.transcripts).toHaveLength(1);
+    expect(failed.map((f) => [f.query, f.reason])).toEqual([
+      ['ENSP00000333994', 'wrong_object_type'],
+      ['ENSE00001829867', 'wrong_object_type'],
+      ['ENSG00000000000', 'not_found'],
+    ]);
+    // Exactly 2 requests: expanded POST for all 4, unexpanded POST for the 3 null IDs only.
+    expect(http.calls).toHaveLength(2);
+    expect(http.calls[0]!.request.url).toBe('https://rest.ensembl.org/lookup/id?expand=1&mane=1');
+    expect(http.calls[1]!.request.url).toBe('https://rest.ensembl.org/lookup/id');
+    const secondBody = (await http.calls[1]!.request.clone().json()) as {
+      ids: string[];
+      expand?: number;
+    };
+    expect(secondBody).toEqual({
+      ids: ['ENSP00000333994', 'ENSE00001829867', 'ENSG00000000000'],
+    });
+  });
+
+  it('spends only 1 request on expanded batch when every ID resolves', async () => {
+    const result = await runToolContract(ensemblLookupGene, {
+      ids: ['ENSG00000244734', 'ENST00000335295'],
+      expand_transcripts: true,
+    });
+    expect(result.isError).toBeUndefined();
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('keeps gene hits only in resolveSymbolAliases when a candidate returns a non-gene object_type', async () => {
+    const result = await runToolContract(ensemblLookupGene, { symbol: 'MIXED_ALIAS' });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      gene: { id: 'ENSG00000244734', displayName: 'HBB', matchedAlias: 'MIXED_ALIAS' },
+    });
+  });
+
+  it('describes gene, transcript, and wrong_object_type on the id input', () => {
+    const desc = ensemblLookupGene.input.shape.id.description ?? '';
+    expect(desc).toContain('ENSG');
+    expect(desc).toContain('ENST');
+    expect(desc).toContain('wrong_object_type');
+  });
+
+  describe('expanded batch when secondary unexpanded POST fails', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([
+      {
+        label: '400',
+        respond: () => Response.json({ error: 'Lookup refused' }, { status: 400 }),
+      },
+      {
+        label: '429',
+        respond: () => new Response('', { status: 429, headers: { 'Retry-After': '1' } }),
+      },
+      {
+        label: '503',
+        respond: () => Response.json({ error: 'Service Unavailable' }, { status: 503 }),
+      },
+      {
+        label: 'network error',
+        respond: () => Promise.reject(new TypeError('fetch failed')),
+      },
+      {
+        label: 'timeout',
+        respond: (request: Request) =>
+          new Promise<Response>((_, reject) => {
+            request.signal.addEventListener('abort', () => reject(request.signal.reason));
+          }),
+      },
+    ])(
+      'keeps succeeded genes and marks unresolved IDs unavailable (never not_found) on secondary $label',
+      async ({ respond }) => {
+        http.reset();
+        http.route({
+          match: (req) =>
+            req.method === 'POST' &&
+            new URL(req.url).pathname === '/lookup/id' &&
+            !new URL(req.url).searchParams.has('expand'),
+          respond,
+        });
+        http.route({ match: () => true, respond: lookupIdFake });
+
+        const result = await settle(
+          runToolContract(ensemblLookupGene, {
+            ids: ['ENSG00000244734', 'ENSP00000333994', 'ENSG00000000000'],
+            expand_transcripts: true,
+          }),
+        );
+        expect(result.isError).toBeUndefined();
+        const { succeeded, failed } = (
+          result.structuredContent as {
+            batch: {
+              succeeded: Array<{ query: string; id: string }>;
+              failed: Array<{ query: string; reason: string; error: string; recovery: string }>;
+            };
+          }
+        ).batch;
+        expect(succeeded.map((g) => g.id)).toEqual(['ENSG00000244734']);
+        expect(failed.map((f) => [f.query, f.reason])).toEqual([
+          ['ENSP00000333994', 'unavailable'],
+          ['ENSG00000000000', 'unavailable'],
+        ]);
+        expect(failed[0]!.error).toContain('ENSP00000333994');
+        expect(failed[0]!.error).toContain('expanded lookup');
+        expect(failed[0]!.recovery).toContain('expand_transcripts');
+
+        const text = contentText(result);
+        expect(text).toContain('- **ENSP00000333994** (unavailable):');
+        expect(text).toContain(failed[0]!.recovery);
+      },
+    );
+
+    it('rethrows caller cancellation on the secondary unexpanded POST instead of degrading', async () => {
+      const controller = new AbortController();
+      http.reset();
+      http.route({
+        match: (req) =>
+          req.method === 'POST' &&
+          new URL(req.url).pathname === '/lookup/id' &&
+          !new URL(req.url).searchParams.has('expand'),
+        respond: () => {
+          controller.abort();
+          throw new DOMException('The operation was aborted.', 'AbortError');
+        },
+      });
+      http.route({ match: () => true, respond: lookupIdFake });
+
+      const result = await settle(
+        runToolContract(
+          ensemblLookupGene,
+          { ids: ['ENSG00000244734', 'ENSP00000333994'], expand_transcripts: true },
+          { context: { signal: controller.signal } },
+        ),
+      );
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ error: { code: -32011 } });
+      expect((result.structuredContent as Record<string, unknown>).batch).toBeUndefined();
+    });
+
+    it('propagates unavailable instead of not_found when an expanded alias secondary POST fails', async () => {
+      http.reset();
+      http.route({
+        match: (req) =>
+          req.method === 'POST' && new URL(req.url).pathname === '/lookup/symbol/homo_sapiens',
+        respond: () => Response.json({}),
+      });
+      http.route({
+        match: (req) =>
+          req.method === 'POST' &&
+          new URL(req.url).pathname === '/lookup/id' &&
+          !new URL(req.url).searchParams.has('expand'),
+        respond: () => Response.json({ error: 'Service Unavailable' }, { status: 503 }),
+      });
+      http.route({ match: () => true, respond: lookupIdFake });
+
+      const result = await settle(
+        runToolContract(ensemblLookupGene, {
+          symbols: ['MIXED_ALIAS'],
+          expand_transcripts: true,
+        }),
+      );
+      expect(result.isError).toBeUndefined();
+      const { succeeded, failed } = (
+        result.structuredContent as {
+          batch: {
+            succeeded: Array<{ query: string }>;
+            failed: Array<{ query: string; reason: string }>;
+          };
+        }
+      ).batch;
+      expect(succeeded).toEqual([]);
+      expect(failed).toEqual([
+        expect.objectContaining({ query: 'MIXED_ALIAS', reason: 'unavailable' }),
+      ]);
+    });
   });
 });

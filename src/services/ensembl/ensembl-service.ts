@@ -294,11 +294,11 @@ function normalizeTranscript(raw: RawTranscriptRecord): TranscriptRecord {
 }
 
 /**
- * The record's type and parent when Ensembl names a type other than `expected`; undefined for
- * the expected type and for a record that names none, which reads as the expected kind.
+ * The record's type and parent when Ensembl names a type outside `expected`; undefined for
+ * an expected type and for a record that names none, which reads as the expected kind.
  */
-function otherObject(raw: RawLookupObject, expected: string): OtherObject | undefined {
-  if (raw.object_type === undefined || raw.object_type === expected) return undefined;
+function otherObject(raw: RawLookupObject, ...expected: string[]): OtherObject | undefined {
+  if (!raw.object_type || expected.includes(raw.object_type)) return undefined;
   return {
     kind: 'other',
     objectType: raw.object_type,
@@ -341,6 +341,39 @@ function normalizeOverlapFeature(raw: RawOverlapFeature): OverlapFeature {
   };
 }
 
+const NUCLEOTIDE_ALLELE = /^[ACGT]+$/i;
+
+/**
+ * True when an Ensembl `allele_string` (`ref/alt…`) carries a deletion alternate —
+ * either an explicit `"-"` alternate (never index-0 `ref`, which marks an insertion
+ * like `"-/G"`) or an anchored pure deletion where a nucleotide `alt` is shorter than
+ * nucleotide `ref` and completely covered by non-overlapping shared prefix + suffix
+ * bases (single-base, multi-base, right-anchored, or two-sided).
+ */
+function hasDeletionAllele(alleleString: string | undefined): boolean {
+  if (!alleleString) return false;
+  const [ref, ...alts] = alleleString.split('/');
+  if (!ref || alts.length === 0) return false;
+  const refUpper = NUCLEOTIDE_ALLELE.test(ref) ? ref.toUpperCase() : undefined;
+  for (const alt of alts) {
+    if (alt === '-') return true;
+    if (!refUpper || alt.length >= refUpper.length || !NUCLEOTIDE_ALLELE.test(alt)) continue;
+    const altUpper = alt.toUpperCase();
+    let prefix = 0;
+    while (prefix < altUpper.length && refUpper[prefix] === altUpper[prefix]) prefix++;
+    let suffix = 0;
+    const maxSuffix = altUpper.length - prefix;
+    while (
+      suffix < maxSuffix &&
+      refUpper[refUpper.length - 1 - suffix] === altUpper[altUpper.length - 1 - suffix]
+    ) {
+      suffix++;
+    }
+    if (prefix + suffix === altUpper.length) return true;
+  }
+  return false;
+}
+
 function normalizeVep(raw: RawVepRecord): VepRecord {
   return {
     ...(raw.allele_string && { alleleString: raw.allele_string }),
@@ -374,12 +407,13 @@ function normalizeVep(raw: RawVepRecord): VepRecord {
         : tc.polyphen && { polyphen: tc.polyphen }),
     })),
     colocatedVariants: (raw.colocated_variants ?? []).map((cv) => {
-      /*
+      /**
        * Ensembl keys a deletion allele's terms with an empty allele (`:pathogenic` on
-       * rs63749819, `T/-`). Read the empty key as `-` only when the record lists `-`
-       * among its alleles; anywhere else it stays malformed and attributes nothing.
+       * rs63749819 `T/-`, rs113993960 `TCTT/T/TCTTCTT`, rs80338939 `CCCCCC/CCCCC/CCCCCCC`).
+       * Read the empty key as `-` only when an alternate in `allele_string` is `-` or an
+       * anchored pure deletion; insertions, SNVs, delins, and malformed records attribute nothing.
        */
-      const emptyKey = cv.allele_string?.split('/').includes('-') ? '-' : '';
+      const emptyKey = hasDeletionAllele(cv.allele_string) ? '-' : '';
       const termsByAllele = new Map<string, string[]>();
       for (const segment of cv.clin_sig_allele?.split(';') ?? []) {
         const [annotated, term, ...extra] = segment.split(':').map((part) => part.trim());
@@ -474,6 +508,17 @@ interface PanHomologyLoad {
   stop: AbortController;
   waiters: number;
 }
+
+/**
+ * Per-ID outcome of `lookupGenesBatch`: a Gene or Transcript record, another Ensembl object
+ * type (`Translation`, `Exon`, etc.), absent from Ensembl, or `unavailable` when Ensembl
+ * omitted the ID from an expanded batch and the unexpanded type check failed.
+ */
+export type BatchIdLookupEntry =
+  | { kind: 'gene'; gene: GeneRecord }
+  | OtherObject
+  | { kind: 'not_found' }
+  | { kind: 'unavailable'; error: McpError };
 
 export class EnsemblService {
   private readonly baseUrl: string;
@@ -640,59 +685,127 @@ export class EnsemblService {
     return normalizeGene(raw);
   }
 
-  async lookupGeneById(id: string, expandTranscripts: boolean, ctx: Context): Promise<GeneRecord> {
-    const expand = expandTranscripts ? '?expand=1&mane=1' : '';
-    const path = `/lookup/id/${encodeURIComponent(unversioned(id))}${expand}`;
-    const raw = await this.fetchWithRetry<RawGeneRecord>(path, ctx);
-    return normalizeGene(raw);
+  private async lookupIdAsGene(
+    id: string,
+    expandTranscripts: boolean,
+    expected: readonly string[],
+    ctx: Context,
+  ): Promise<{ kind: 'gene'; gene: GeneRecord } | OtherObject> {
+    const path = `/lookup/id/${encodeURIComponent(unversioned(id))}`;
+    let raw: RawGeneRecord;
+    if (expandTranscripts) {
+      try {
+        raw = await this.fetchWithRetry<RawGeneRecord>(`${path}?expand=1&mane=1`, ctx);
+      } catch (err) {
+        if (!(err instanceof McpError) || !err.message.startsWith(EXPAND_REFUSED)) throw err;
+        const other = otherObject(
+          await this.fetchWithRetry<RawLookupObject>(path, ctx),
+          ...expected,
+        );
+        if (!other) throw err;
+        return other;
+      }
+    } else {
+      raw = await this.fetchWithRetry<RawGeneRecord>(path, ctx);
+    }
+    return otherObject(raw, ...expected) ?? { kind: 'gene', gene: normalizeGene(raw) };
+  }
+
+  /**
+   * The Gene or Transcript record for a stable ID, or what Ensembl holds under it instead.
+   * Records omitting `object_type` read as a gene record. When `expandTranscripts` is true
+   * and Ensembl refuses expansion for a Translation or Exon, one unexpanded request learns
+   * its type (the refusal stands if it names none).
+   */
+  lookupGeneById(
+    id: string,
+    expandTranscripts: boolean,
+    ctx: Context,
+  ): Promise<{ kind: 'gene'; gene: GeneRecord } | OtherObject> {
+    return this.lookupIdAsGene(id, expandTranscripts, ['Gene', 'Transcript'], ctx);
   }
 
   /**
    * The expanded gene record for a stable ID that names a gene, or what Ensembl holds under it
    * instead. One request answers a gene or a transcript; Ensembl refuses to expand a translation
    * or exon, and one unexpanded request then names its type (the refusal stands if it names
-   * none). `lookupGeneById` stays untyped: `ensembl_lookup_gene` serves every record type.
+   * none). `lookupGeneById` accepts both Gene and Transcript; `lookupGeneOnly` accepts only Gene.
    */
-  async lookupGeneOnly(
+  lookupGeneOnly(
     id: string,
     ctx: Context,
   ): Promise<{ kind: 'gene'; gene: GeneRecord } | OtherObject> {
-    const path = `/lookup/id/${encodeURIComponent(unversioned(id))}`;
-    let raw: RawGeneRecord;
-    try {
-      raw = await this.fetchWithRetry<RawGeneRecord>(`${path}?expand=1&mane=1`, ctx);
-    } catch (err) {
-      if (!(err instanceof McpError) || !err.message.startsWith(EXPAND_REFUSED)) throw err;
-      const other = otherObject(await this.fetchWithRetry<RawLookupObject>(path, ctx), 'Gene');
-      if (!other) throw err;
-      return other;
-    }
-    return otherObject(raw, 'Gene') ?? { kind: 'gene', gene: normalizeGene(raw) };
+    return this.lookupIdAsGene(id, true, ['Gene'], ctx);
   }
 
   /**
-   * One `POST /lookup/id` for every ID, each sent once and unversioned. The records are
-   * keyed by the IDs as given, so inputs that differ only by version share a record;
-   * an ID Ensembl does not hold is absent.
+   * One `POST /lookup/id` for every ID, each sent once and unversioned, classifying each
+   * submitted ID into a Gene/Transcript record, another Ensembl `object_type`, or `not_found`.
+   * When `expandTranscripts` is true, Ensembl coerces non-expandable IDs (`Translation`, `Exon`)
+   * to `null` alongside missing IDs; one unexpanded `POST /lookup/id` on only those `null`/absent
+   * keys separates `OtherObject` from `not_found`. If that secondary check fails with a
+   * non-cancellation error, already-resolved genes stay and the unresolved IDs report `unavailable`.
    */
   async lookupGenesBatch(
     ids: string[],
     expandTranscripts: boolean,
     ctx: Context,
-  ): Promise<Map<string, GeneRecord>> {
-    const body: Record<string, unknown> = { ids: [...new Set(ids.map(unversioned))] };
+  ): Promise<Map<string, BatchIdLookupEntry>> {
+    const uniqueKeys = [...new Set(ids.map(unversioned))];
+    if (uniqueKeys.length === 0) return new Map();
+
+    const body: Record<string, unknown> = { ids: uniqueKeys };
     if (expandTranscripts) body.expand = 1;
     const path = `/lookup/id${expandTranscripts ? '?expand=1&mane=1' : ''}`;
     const raw = await this.fetchWithRetry<Record<string, RawGeneRecord | null>>(path, ctx, {
       method: 'POST',
       body,
     });
-    const result = new Map<string, GeneRecord>();
+
+    let unexpanded: Record<string, RawGeneRecord | null> | undefined;
+    let typeCheckError: McpError | undefined;
+    if (expandTranscripts) {
+      const missingKeys = uniqueKeys.filter((key) => !Object.hasOwn(raw, key) || !raw[key]);
+      if (missingKeys.length > 0) {
+        try {
+          unexpanded = await this.fetchWithRetry<Record<string, RawGeneRecord | null>>(
+            '/lookup/id',
+            ctx,
+            { method: 'POST', body: { ids: missingKeys } },
+          );
+        } catch (err) {
+          if (
+            ctx.signal.aborted ||
+            (err instanceof Error && err.name === 'AbortError') ||
+            (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled)
+          ) {
+            throw err;
+          }
+          typeCheckError =
+            err instanceof McpError
+              ? err
+              : serviceUnavailable(err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+
+    const toEntry = (record: RawGeneRecord): BatchIdLookupEntry =>
+      otherObject(record, 'Gene', 'Transcript') ?? { kind: 'gene', gene: normalizeGene(record) };
+
+    const result = new Map<string, BatchIdLookupEntry>();
     for (const id of ids) {
       // Own keys only: a caller's ID such as "constructor" must not read the prototype.
       const key = unversioned(id);
-      const record = Object.hasOwn(raw, key) ? raw[key] : null;
-      if (record) result.set(id, normalizeGene(record));
+      const record =
+        (Object.hasOwn(raw, key) ? raw[key] : null) ??
+        (unexpanded && Object.hasOwn(unexpanded, key) ? unexpanded[key] : null);
+      if (record) {
+        result.set(id, toEntry(record));
+      } else if (typeCheckError) {
+        result.set(id, { kind: 'unavailable', error: typeCheckError });
+      } else {
+        result.set(id, { kind: 'not_found' });
+      }
     }
     return result;
   }
@@ -852,7 +965,7 @@ export class EnsemblService {
     await Promise.all(Array.from({ length: Math.min(XREF_CONCURRENCY, pending.length) }, worker));
 
     const candidateIds = [...new Set([...idsBySymbol.values()].flat())];
-    let genes = new Map<string, GeneRecord>();
+    let genes = new Map<string, BatchIdLookupEntry>();
     if (candidateIds.length > 0) {
       try {
         genes = await this.lookupGenesBatch(candidateIds, expandTranscripts, ctx);
@@ -884,9 +997,18 @@ export class EnsemblService {
         result.set(symbol, { kind: 'unavailable', error });
         continue;
       }
-      let matches = (idsBySymbol.get(symbol) ?? [])
-        .map((id) => genes.get(id))
-        .filter((gene): gene is GeneRecord => gene !== undefined);
+      const candidateEntries = (idsBySymbol.get(symbol) ?? []).map((id) => genes.get(id));
+      const unavailableEntry = candidateEntries.find(
+        (entry): entry is Extract<BatchIdLookupEntry, { kind: 'unavailable' }> =>
+          entry?.kind === 'unavailable',
+      );
+      if (unavailableEntry) {
+        result.set(symbol, { kind: 'unavailable', error: unavailableEntry.error });
+        continue;
+      }
+      let matches = candidateEntries.flatMap((entry) =>
+        entry?.kind === 'gene' ? [entry.gene] : [],
+      );
       if (matches.length > 1) {
         const regions = await readReferenceRegions();
         const onReference = matches.filter((gene) => regions.has(gene.chromosome ?? ''));
