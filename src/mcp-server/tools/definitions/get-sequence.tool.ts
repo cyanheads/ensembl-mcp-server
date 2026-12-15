@@ -7,12 +7,19 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
+  clippedRegionNotice,
+  compareDigitStrings,
+  flankPaddingNotice,
   isMitochondrionAlias,
   isReversed,
+  isZeroEnd,
   mentionsInOrder,
   mitochondrionMessage,
+  type ParsedRegion,
+  parseEnsemblCoordDesc,
   parseRegion,
   reversedMessage,
+  zeroEndMessage,
 } from '@/mcp-server/tools/region-grammar.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
@@ -46,12 +53,13 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       .trim()
       .min(1)
       .describe(
-        'Ensembl stable ID (ENSG…, ENST…, ENSP…) or a genomic region for region mode — an id ' +
+        'Ensembl stable ID (ENSG…, ENST…, ENSP…, ENSE…) or a genomic region for region mode — an id ' +
           'containing a colon is a region. A version suffix on a stable ID (ENST00000380152.8) is ' +
-          'dropped before the request. Region accepts species:chr:start-end ' +
+          'dropped before the request; the resolved version is returned in version when Ensembl supplies one. ' +
+          'Region accepts species:chr:start-end ' +
           '(e.g. homo_sapiens:13:32315086-32400268) or a bare chr:start-end ' +
-          '(e.g. 13:32315086-32400268) when the species field is set. Coordinates are whole ' +
-          'numbers; start..end works as well as start-end, and a :1 or :-1 suffix picks the ' +
+          '(e.g. 13:32315086-32400268) when the species field is set. Coordinates are 1-based whole ' +
+          'numbers (end at least 1); start..end works as well as start-end, and a :1 or :-1 suffix picks the ' +
           'strand (13:32315086-32315100:-1 returns the reverse complement). A region needs start ' +
           'at or below end, within the sequence region, and spans at most 10,000,000 bases. ' +
           'Name chromosomes as Ensembl does (13, X, MT; chr13 also works); the mitochondrion is MT ' +
@@ -65,11 +73,12 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       .describe(
         'Sequence type to retrieve. ' +
           'genomic: full genomic DNA including introns (default). ' +
-          'cdna: spliced transcript sequence (requires ENST… ID). ' +
+          'cdna: spliced transcript sequence (requires ENST… ID; also accepted on ENSE… exons). ' +
           'cds: coding sequence only, no UTRs (requires ENST… ID with coding transcript). ' +
           'protein: amino acid sequence (requires ENST… or ENSP… ID). ' +
           'Region ids are genomic-only — request cdna, cds, or protein from a transcript or protein stable ID. ' +
-          'A protein ID (ENSP…) serves only its protein; a non-coding transcript has no protein or cds.',
+          'A protein ID (ENSP…) serves only its protein; a non-coding transcript has no protein or cds; ' +
+          "an exon ID (ENSE…) serves genomic (and cdna) sequence only — request cds or protein from a transcript ID such as the exon row's parentId.",
       ),
     species: z
       .string()
@@ -122,6 +131,13 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
   }),
   output: z.object({
     id: z.string().describe('The stable ID or region used for the lookup.'),
+    version: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        'Resolved Ensembl record version for stable-ID queries (omitted for regions and versionless IDs).',
+      ),
     type: z.string().describe('Sequence type returned (genomic, cdna, cds, or protein).'),
     seq: z
       .string()
@@ -154,8 +170,9 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       .string()
       .optional()
       .describe(
-        'Guidance about the window: how to continue when truncated, or why it is empty when the ' +
-          'offset is past the end.',
+        'Guidance about the returned sequence: clipped region bounds, N padding from flank expansion ' +
+          'past sequence-region bounds, how to continue when truncated, or why the window is empty ' +
+          'when the offset is past the end.',
       ),
   },
 
@@ -176,14 +193,16 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       code: JsonRpcErrorCode.ValidationError,
       when:
         'The requested type does not exist for the id: cdna, cds, or protein for a region id or a ' +
-        'gene ID; genomic, cdna, or cds for a protein ID; or protein or cds for a non-coding transcript.',
+        'gene ID; genomic, cdna, or cds for a protein ID; cds or protein for an exon ID; or protein ' +
+        'or cds for a non-coding transcript.',
       recovery:
-        'Region ids are genomic-only, a gene ID serves only its genomic sequence, and a protein ID ' +
-        'serves only its protein. Request cdna or cds from a transcript ID (ENST…) and protein from ' +
-        'a transcript or protein ID (ENST…/ENSP…); a non-coding transcript has no protein or CDS, so ' +
-        'request cdna or genomic from it. Use canonicalTranscript from ensembl_lookup_gene; ' +
-        'expand_transcripts=true adds transcript biotypes, then request the sequence from that ' +
-        'transcript ID.',
+        'Region ids are genomic-only, a gene ID serves only its genomic sequence, a protein ID ' +
+        'serves only its protein, and an exon ID (ENSE…) serves genomic (and cdna) sequence only. ' +
+        'Request cdna or cds from a transcript ID (ENST…) and protein from a transcript or protein ' +
+        'ID (ENST…/ENSP…); for an exon row, use its parentId transcript for cds or protein. A ' +
+        'non-coding transcript has no protein or CDS, so request cdna or genomic from it. Use ' +
+        'canonicalTranscript from ensembl_lookup_gene; expand_transcripts=true adds transcript ' +
+        'biotypes, then request the sequence from that transcript ID.',
     },
     {
       reason: 'invalid_species',
@@ -207,18 +226,18 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       code: JsonRpcErrorCode.ValidationError,
       when:
         'A region id is not in the [species:]chr:start-end form, has its start after its end, ' +
-        'starts past the end of its sequence region, spans more than the 10,000,000-base maximum, ' +
-        'names the mitochondrion M or chrM where Ensembl resolves that to another region or none, ' +
-        'or names a sequence region the species lacks.',
+        'has an end coordinate of 0, starts past the end of its sequence region, spans more than ' +
+        'the 10,000,000-base maximum, names the mitochondrion M or chrM where Ensembl resolves ' +
+        'that to another region or none, or names a sequence region the species lacks.',
       recovery:
-        'Write the region as [species:]chr:start-end with whole-number coordinates (start..end ' +
-        'and a :1 or :-1 strand suffix also work, e.g. 13:32315086-32315100:-1). Give start at or ' +
-        'below end, within the sequence region length for the target assembly, spanning at most ' +
-        '10,000,000 bases; split a longer region into windows of at most 10,000,000 bases. Name ' +
-        'the chromosome as Ensembl does (13, X, MT; chr13 is also accepted) — the mitochondrion ' +
-        'is MT in vertebrates, mitochondrion_genome in Drosophila, and MtDNA in C. elegans; use ' +
-        'that name where M or chrM is rejected. ensembl_lookup_gene reports valid coordinates ' +
-        'for any gene.',
+        'Write the region as [species:]chr:start-end with 1-based whole-number coordinates (end at ' +
+        'least 1; start..end and a :1 or :-1 strand suffix also work, e.g. 13:32315086-32315100:-1). ' +
+        'Give start at or below end, within the sequence region length for the target assembly, ' +
+        'spanning at most 10,000,000 bases; split a longer region into windows of at most 10,000,000 ' +
+        'bases. Name the chromosome as Ensembl does (13, X, MT; chr13 is also accepted) — the ' +
+        'mitochondrion is MT in vertebrates, mitochondrion_genome in Drosophila, and MtDNA in ' +
+        'C. elegans; use that name where M or chrM is rejected. ensembl_lookup_gene reports valid ' +
+        'coordinates for any gene.',
     },
   ],
 
@@ -232,6 +251,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     const service = getEnsemblService();
 
     let resolved: SequenceRecord;
+    let regionContext: { parsed: ParsedRegion; species: string } | undefined;
     // Stable IDs never contain a colon, so an id with one is region input, and the
     // grammar decides whether it carries a species prefix.
     if (input.id.includes(':')) {
@@ -263,6 +283,9 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       if (isReversed(parsed)) {
         throw ctx.fail('invalid_region', reversedMessage(input.id, parsed));
       }
+      if (isZeroEnd(parsed)) {
+        throw ctx.fail('invalid_region', zeroEndMessage(input.id));
+      }
       const failOnUnknownSpecies = (err: unknown) => {
         if (UNKNOWN_SPECIES.test(err instanceof Error ? err.message : String(err))) {
           throw ctx.fail('invalid_species', `Species "${species}" not recognized by Ensembl.`);
@@ -287,7 +310,11 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           failOnUnknownSpecies(err);
-          if (/cannot request a slice|maximum allowed length|no slice found/i.test(msg)) {
+          if (
+            /cannot request a slice|maximum allowed length|no slice found|negative or 0 end/i.test(
+              msg,
+            )
+          ) {
             throw ctx.fail('invalid_region', `Invalid region ${input.id}: ${msg}`);
           }
           if (/not found|invalid|no stable id/i.test(msg)) {
@@ -295,6 +322,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
           }
           throw err;
         });
+      regionContext = { parsed, species };
     } else {
       resolved = await service
         .getSequenceById(input.id, input.type, input.expand_5prime, input.expand_3prime, ctx)
@@ -310,6 +338,14 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
               'type_mismatch',
               `Ensembl has no ${input.type} sequence for ${input.id}. A non-coding transcript has no ` +
                 'protein or CDS sequence — request cdna or genomic from it instead.',
+            );
+          }
+          // Exon stable IDs serve genomic (and cdna) sequence only; Ensembl refuses cds/protein
+          // with "The type <t> can not be use when retrieving an Exon".
+          if (!notFound && /can ?not be used? when retrieving an exon/i.test(msg)) {
+            throw ctx.fail(
+              'type_mismatch',
+              `Cannot request type "${input.type}" from an exon ID (${input.id}): an exon serves genomic (and cdna) sequence only, while cds and protein require a transcript ID such as the exon row's parentId.`,
             );
           }
           if (
@@ -342,6 +378,63 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       }
     }
 
+    // ctx.enrich.notice is last-wins, so clipping, flank N-padding, and windowing compose
+    // into ONE string, computed against the full resolved sequence before window slicing.
+    const fragments: string[] = [];
+    const desc = parseEnsemblCoordDesc(regionContext ? resolved.id : (resolved.description ?? ''));
+    if (desc) {
+      // Ensembl ignores flank expansion on non-genomic stable-ID requests; regions are always genomic.
+      const [expand5, expand3] =
+        input.type === 'genomic' ? [input.expand_5prime, input.expand_3prime] : [0, 0];
+      const lowFlank = desc.strand === -1 ? expand3 : expand5;
+      const highFlank = desc.strand === -1 ? expand5 : expand3;
+      let regionLength: number | undefined;
+
+      if (regionContext) {
+        const clippedStart = desc.start + lowFlank;
+        const clippedEnd = desc.end - highFlank;
+        if (clippedStart >= 1 && clippedEnd >= 1) {
+          const startDiff = compareDigitStrings(regionContext.parsed.start, String(clippedStart));
+          const endDiff = compareDigitStrings(regionContext.parsed.end, String(clippedEnd));
+          if (startDiff !== 0 || endDiff !== 0) {
+            if (endDiff > 0) regionLength = clippedEnd;
+            fragments.push(
+              clippedRegionNotice({
+                chromosome: desc.name,
+                requestedStart: regionContext.parsed.start,
+                requestedEnd: regionContext.parsed.end,
+                effectiveStart: clippedStart,
+                effectiveEnd: clippedEnd,
+                ...(regionLength !== undefined && { regionLength }),
+              }),
+            );
+          }
+        }
+      }
+
+      const leftOverflow = desc.start < 1 ? Math.min(resolved.seq.length, 1 - desc.start) : 0;
+      const highOutermost = desc.strand === -1 ? resolved.seq[0] : resolved.seq.at(-1);
+      if (regionLength === undefined && highFlank > 0 && highOutermost?.toUpperCase() === 'N') {
+        const species = regionContext?.species ?? (await service.lookupSpeciesById(input.id, ctx));
+        if (species) {
+          regionLength = (await service.getRegionInfo(species, desc.name, ctx))?.length;
+        }
+      }
+      const rightOverflow =
+        regionLength !== undefined && desc.end > regionLength
+          ? Math.min(resolved.seq.length, desc.end - regionLength)
+          : 0;
+      const leadingN = desc.strand === -1 ? rightOverflow : leftOverflow;
+      const trailingN = desc.strand === -1 ? leftOverflow : rightOverflow;
+      const padNotice = flankPaddingNotice({
+        chromosome: desc.name,
+        leadingN,
+        trailingN,
+        ...(regionLength !== undefined && { regionLength }),
+      });
+      if (padNotice) fragments.push(padNotice);
+    }
+
     // The window is a post-fetch slice of the resolved sequence, so it indexes past any
     // expansion flank and `length` stays the full length. Ensembl's own start/end trim
     // would hide the full length and cannot be combined with expansion.
@@ -349,16 +442,19 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     const end = input.max_length > 0 ? Math.min(input.offset + input.max_length, length) : length;
     const truncated = end < length;
     if (input.offset >= length) {
-      ctx.enrich.notice(
+      fragments.push(
         `No characters returned: offset ${input.offset} is at or past the end of the sequence, ` +
           `which is ${length.toLocaleString('en-US')} characters long. Request an offset below the length.`,
       );
     } else if (truncated) {
-      ctx.enrich.notice(
+      fragments.push(
         `Showing ${(end - input.offset).toLocaleString('en-US')} of ${length.toLocaleString('en-US')} characters ` +
           `from offset ${input.offset}. Call again with offset ${end} for the next window, or set ` +
           'max_length to 0 for everything from offset to the end.',
       );
+    }
+    if (fragments.length > 0) {
+      ctx.enrich.notice(fragments.join(' '));
     }
 
     // molecule served the type check above; the output reports the type, never both.
@@ -379,6 +475,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     lines.push(
       `**Type:** ${escapeMarkdownInline(result.type)} | **Length:** ${result.length.toLocaleString('en-US')} ${unit}`,
     );
+    if (result.version !== undefined) lines.push(`**Version:** ${result.version}`);
     if (result.description)
       lines.push(`**Description:** ${escapeMarkdownInline(result.description)}`);
     const extent = result.truncated

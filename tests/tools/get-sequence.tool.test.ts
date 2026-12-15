@@ -11,11 +11,15 @@ import type { SequenceRecord } from '@/services/ensembl/types.js';
 
 const mockGetSequenceById = vi.fn();
 const mockGetSequenceByRegion = vi.fn();
+const mockGetRegionInfo = vi.fn();
+const mockLookupGeneById = vi.fn();
 
 vi.mock('@/services/ensembl/ensembl-service.js', () => ({
   getEnsemblService: () => ({
     getSequenceById: mockGetSequenceById,
     getSequenceByRegion: mockGetSequenceByRegion,
+    getRegionInfo: mockGetRegionInfo,
+    lookupGeneById: mockLookupGeneById,
   }),
 }));
 
@@ -788,5 +792,123 @@ describe('ensemblGetSequence numbers under a non-English process locale', () => 
       'No characters returned: offset 90000 is at or past the end of the sequence, which is 85,183 characters long. Request an offset below the length.',
     );
     expect(contentText(result)).not.toContain('85.183');
+  });
+});
+
+describe('ensemblGetSequence resolved version (issue #87)', () => {
+  beforeEach(() => {
+    mockGetSequenceById.mockReset();
+    mockGetSequenceByRegion.mockReset();
+    mockGetRegionInfo.mockReset();
+    mockLookupGeneById.mockReset();
+  });
+
+  it('surfaces numeric version on both structuredContent and format() when present', async () => {
+    mockGetSequenceById.mockResolvedValueOnce({
+      ...mockSequence,
+      id: 'ENST00000380152',
+      version: 8,
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000380152.7',
+      type: 'genomic',
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({ id: 'ENST00000380152', version: 8 });
+    expect(contentText(result)).toContain('**Version:** 8');
+  });
+
+  it('omits version from both surfaces when absent', async () => {
+    mockGetSequenceById.mockResolvedValueOnce(mockSequence);
+    const result = await runToolContract(ensemblGetSequence, { id: 'AT2G18790.1' });
+    expect(result.structuredContent).not.toHaveProperty('version');
+    expect(contentText(result)).not.toContain('**Version:**');
+  });
+});
+
+describe('ensemblGetSequence exon type_mismatch (issue #90)', () => {
+  beforeEach(() => {
+    mockGetSequenceById.mockReset();
+    mockGetSequenceByRegion.mockReset();
+  });
+
+  it.each([
+    ['protein', 'The type protein can not be use when retrieving an Exon'],
+    ['cds', 'The type cds can not be use when retrieving an Exon'],
+    ['protein', 'The type protein cannot be used when retrieving an Exon'],
+  ])(
+    'classifies exon %s refusal as type_mismatch naming genomic and parentId',
+    async (type, msg) => {
+      mockGetSequenceById.mockRejectedValueOnce(validationError(msg));
+      const result = await runToolContract(ensemblGetSequence, {
+        id: 'ENSE00003753508',
+        type: type as 'protein' | 'cds',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32007, data: { reason: 'type_mismatch' } },
+      });
+      const text = contentText(result);
+      expect(text).toContain('genomic');
+      expect(text).toContain('parentId');
+    },
+  );
+
+  it('mentions exons in type_mismatch contract and id/type descriptions', () => {
+    const entry = ensemblGetSequence.errors!.find((e) => e.reason === 'type_mismatch')!;
+    expect(entry.when.toLowerCase()).toContain('exon');
+    expect(entry.recovery.toLowerCase()).toContain('exon');
+    expect(ensemblGetSequence.input.shape.id.description).toContain('ENSE');
+    expect(ensemblGetSequence.input.shape.type.description?.toLowerCase()).toContain('exon');
+  });
+});
+
+describe('ensemblGetSequence clipped intervals, padding, and zero-end guard (issue #77)', () => {
+  beforeEach(() => {
+    mockGetSequenceById.mockReset();
+    mockGetSequenceByRegion.mockReset();
+    mockGetRegionInfo.mockReset();
+    mockLookupGeneById.mockReset();
+  });
+
+  it.each(['MT:0-0', 'MT:00-00', 'MT:0..0', 'homo_sapiens:MT:0-0'])(
+    'rejects %s as invalid_region before calling the service',
+    async (id) => {
+      const result = await runToolContract(ensemblGetSequence, { id, species: 'homo_sapiens' });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32007, data: { reason: 'invalid_region' } },
+      });
+      expect(contentText(result)).toContain('end coordinate of 0');
+      expect(mockGetSequenceByRegion).not.toHaveBeenCalled();
+    },
+  );
+
+  it('composes clipping, N-padding, and window truncation into ONE notice computed from the full sequence', async () => {
+    mockGetSequenceByRegion.mockResolvedValueOnce({
+      id: 'chromosome:GRCh38:MT:16560:16574:1',
+      type: 'genomic',
+      seq: 'CATCACGATGNNNNN',
+      length: 15,
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:16560-16600',
+      expand_3prime: 5,
+      max_length: 8,
+    });
+    expect(result.isError).toBeUndefined();
+    const structured = result.structuredContent as WindowResult;
+    expect(structured.seq).toBe('CATCACGA');
+    expect(structured.length).toBe(15);
+    expect(structured.truncated).toBe(true);
+    expect(structured.nextOffset).toBe(8);
+    expect(structured.notice).toContain(
+      'Ensembl clipped requested region MT:16560-16600 to MT:16560-16569',
+    );
+    expect(structured.notice).toContain('16,569 bp');
+    expect(structured.notice).toContain('5 returned bases are N padding (5 trailing N)');
+    expect(structured.notice).toContain('Showing 8 of 15 characters');
+    expect(contentText(result)).toContain(`> ${structured.notice}`);
+    expect(mockGetRegionInfo).not.toHaveBeenCalled();
   });
 });

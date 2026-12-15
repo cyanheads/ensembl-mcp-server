@@ -14,13 +14,17 @@ import {
   pastEndNotice,
 } from '@/mcp-server/tools/paging.js';
 import {
+  clippedRegionNotice,
+  compareDigitStrings,
   isMitochondrionAlias,
   isReversed,
+  isZeroEnd,
   leadingChromosome,
   mentionsInOrder,
   mitochondrionMessage,
   parseRegion,
   reversedMessage,
+  zeroEndMessage,
 } from '@/mcp-server/tools/region-grammar.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
@@ -56,7 +60,10 @@ const FeatureSchema = z.object({
   chromosome: z.string().describe('Chromosome or sequence region name.'),
   start: z.number().describe('Start position on the chromosome (1-based).'),
   end: z.number().describe('End position on the chromosome (1-based).'),
-  strand: z.number().optional().describe('Strand: 1 for forward, -1 for reverse.'),
+  strand: z
+    .number()
+    .optional()
+    .describe('Strand: 1 for forward, -1 for reverse, 0 for unstranded.'),
   description: z.string().optional().describe('Feature description when provided.'),
   consequenceType: z
     .string()
@@ -181,7 +188,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
       .string()
       .optional()
       .describe(
-        'Guidance about the result set: empty, offset past the end, max_results clamped, more features following, biotype not applied to a requested type, large, or missing assembly.',
+        'Guidance about the result set: empty, offset past the end, clipped region bounds, max_results clamped, more features following, biotype not applied to a requested type, large, or missing assembly.',
       ),
     truncated: z
       .boolean()
@@ -203,12 +210,14 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
       reason: 'invalid_region',
       code: JsonRpcErrorCode.ValidationError,
       when:
-        'The region string could not be parsed, has its start greater than its end, names the ' +
-        'mitochondrion M or chrM where Ensembl resolves that to another region or none, contains ' +
-        'coordinates outside the sequence region, or spans more than the 5,000,000-base maximum.',
+        'The region string could not be parsed, has its start greater than its end, has an end ' +
+        'coordinate of 0, names the mitochondrion M or chrM where Ensembl resolves that to ' +
+        'another region or none, contains coordinates outside the sequence region, or spans more ' +
+        'than the 5,000,000-base maximum.',
       recovery:
-        'Use the format [species:]chr:start-end (e.g. 13:32315086-32400268) with start at or below ' +
-        'end, spanning at most 5,000,000 bases; split a larger area into smaller windows. ' +
+        'Use the format [species:]chr:start-end (e.g. 13:32315086-32400268) with 1-based ' +
+        'coordinates (end at least 1) and start at or below end, spanning at most 5,000,000 ' +
+        'bases; split a larger area into smaller windows. ' +
         'Chromosome names normalize either way — canonical vertebrate names omit the chr prefix ' +
         '(13, not chr13), but a chr-prefixed name is also accepted; the mitochondrion is MT in ' +
         'vertebrates, mitochondrion_genome in Drosophila, and MtDNA in C. elegans — use that name ' +
@@ -235,21 +244,22 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
   ],
 
   async handler(input, ctx) {
+    const biotype = input.biotype?.trim() || undefined;
     ctx.log.info('Querying region', {
       species: input.species,
       region: input.region,
       features: input.feature,
-      biotype: input.biotype,
+      biotype,
       maxResults: input.max_results,
       offset: input.offset,
     });
     const service = getEnsemblService();
 
     // A species prefix names the organism the coordinates belong to, so it wins over the
-    // species field, and Ensembl receives the region without it. Two shapes are rejected
-    // before the request; everything else is forwarded as written, including forms the
-    // grammar does not take (comma-grouped coordinates, a start-only MT:16000), which
-    // Ensembl serves or rejects itself.
+    // species field, and Ensembl receives the region without it. Reversed, zero-end, and
+    // non-resolving M/chrM shapes are rejected before the request; everything else is
+    // forwarded as written, including forms the grammar does not take (comma-grouped
+    // coordinates, a start-only MT:16000), which Ensembl serves or rejects itself.
     const parsed = parseRegion(input.region);
     const species = parsed?.species ?? input.species;
     const region = parsed?.region ?? input.region;
@@ -262,6 +272,9 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     }
     if (parsed && isReversed(parsed)) {
       throw ctx.fail('invalid_region', reversedMessage(input.region, parsed));
+    }
+    if (parsed && isZeroEnd(parsed)) {
+      throw ctx.fail('invalid_region', zeroEndMessage(input.region));
     }
     const chromosome = parsed?.chromosome ?? leadingChromosome(region);
     if (isMitochondrionAlias(chromosome)) {
@@ -282,7 +295,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     }
 
     const features = await service
-      .queryRegion(species, region, input.feature, input.biotype, ctx)
+      .queryRegion(species, region, input.feature, biotype, ctx)
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         if (
@@ -290,7 +303,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
           /coordinate|parse/i.test(msg) ||
           /is not a valid (?:start|end|chr|strand)/i.test(msg) ||
           /no slice found|cannot request a slice|could not decode region/i.test(msg) ||
-          /maximum allowed length/i.test(msg)
+          /maximum allowed length|negative or 0 end/i.test(msg)
         ) {
           throw ctx.fail('invalid_region', `Invalid region "${input.region}": ${msg}`);
         }
@@ -299,6 +312,12 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
         }
         throw err;
       });
+
+    // Cached once per (species, chromosome) per process; bounded with no retries and
+    // degrades to undefined on non-cancellation errors, while propagating caller cancellation.
+    const regionInfo = parsed
+      ? await service.getRegionInfo(species, parsed.chromosome, ctx)
+      : undefined;
 
     // 0 or a value above the cap asks for as many features as one page holds. Strict
     // mode rejects a value above the cap at the schema, so only 0 is clamped there.
@@ -328,12 +347,13 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     const totalCount = ordered.length;
     const { page: returned, nextOffset } = pageOf(ordered, input.offset, limit);
 
-    // Every overlap row type except regulatory carries its assembly, so read it from
-    // the full set at no request cost; only an empty or regulatory-only result needs
-    // the species-default lookup. A failed lookup degrades to a notice, but a
-    // cancelled request still fails.
+    // Every overlap row type except regulatory carries its assembly, and getRegionInfo
+    // carries assembly_name for parsed regions; only an unparsed empty/regulatory-only
+    // result or a failed region-info read needs the species-default lookup. A failed
+    // lookup degrades to a notice, but a cancelled request still fails.
     const assemblyName =
       features.find((f) => f.assemblyName)?.assemblyName ??
+      regionInfo?.assemblyName ??
       (await service.getDefaultAssemblyName(species, ctx).catch((err: unknown) => {
         if (ctx.signal.aborted) throw err;
         ctx.log.warning('Assembly lookup failed', {
@@ -342,6 +362,23 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
         });
         return;
       }));
+
+    let clipNotice: string | undefined;
+    if (parsed) {
+      const startClipped = compareDigitStrings(parsed.start, '1') < 0;
+      const endClipped =
+        regionInfo !== undefined && compareDigitStrings(parsed.end, String(regionInfo.length)) > 0;
+      if (startClipped || endClipped) {
+        clipNotice = clippedRegionNotice({
+          chromosome: parsed.chromosome,
+          requestedStart: parsed.start,
+          requestedEnd: parsed.end,
+          effectiveStart: startClipped ? '1' : parsed.start,
+          effectiveEnd: endClipped ? String(regionInfo.length) : parsed.end,
+          ...(regionInfo !== undefined && { regionLength: regionInfo.length }),
+        });
+      }
+    }
 
     // biotype narrows only these requested types, so only they make it a cause or a remedy.
     const filterable = input.feature.some((f) => BIOTYPE_FILTERED.has(f));
@@ -352,14 +389,17 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     if (totalCount === 0) {
       fragments.push(
         `No ${input.feature.join(', ')} features found in ${region} for ${species}. ` +
-          (input.biotype && filterable
-            ? `The biotype filter "${input.biotype}" may exclude matching features. ` +
+          (biotype && filterable
+            ? `The biotype filter "${biotype}" may exclude matching features. ` +
               'Biotypes are case-sensitive (protein_coding, lncRNA). Remove the biotype filter to inspect the region. '
             : 'The region may be intergenic, or the coordinates may not cover the intended locus. ') +
           'Use ensembl_lookup_gene to confirm the locus coordinates.',
       );
     } else if (input.offset >= totalCount) {
       fragments.push(pastEndNotice('features', input.offset, totalCount));
+    }
+    if (clipNotice) {
+      fragments.push(clipNotice);
     }
     if (clampNotice) {
       fragments.push(clampNotice);
@@ -369,14 +409,14 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
         `Showing ${returned.length} of ${totalCount} features from offset ${input.offset}. Call again with offset ${nextOffset} (nextOffset) for the next page${limit < PAGE_CAP ? `, raise max_results (at most ${PAGE_CAP})` : ''}, or query a smaller region.`,
       );
     }
-    if (input.biotype && unfiltered.length > 0) {
+    if (biotype && unfiltered.length > 0) {
       fragments.push(
-        `Ensembl applies biotype only to gene, transcript, and exon features (an exon by its parent transcript's biotype), so the ${unfiltered.join(' and ')} features are not filtered by "${input.biotype}".`,
+        `Ensembl applies biotype only to gene, transcript, and exon features (an exon by its parent transcript's biotype), so the ${unfiltered.join(' and ')} features are not filtered by "${biotype}".`,
       );
     }
     if (totalCount > 1000) {
       fragments.push(
-        `Large result set (${totalCount} features). Consider narrowing the region${filterable && !input.biotype ? ' or filtering by biotype' : ''} to reduce context usage.`,
+        `Large result set (${totalCount} features). Consider narrowing the region${filterable && !biotype ? ' or filtering by biotype' : ''} to reduce context usage.`,
       );
     }
     if (!assemblyName) {
@@ -431,8 +471,16 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
       if (f.id) lines.push(`**ID:** ${escapeMarkdownInline(f.id)}`);
       lines.push(`**Type:** ${escapeMarkdownInline(f.featureType)}`);
       if (f.biotype) lines.push(`**Biotype:** ${escapeMarkdownInline(f.biotype)}`);
+      const strandSuffix =
+        f.strand == null
+          ? ''
+          : f.strand === 1
+            ? ' strand:1 (+)'
+            : f.strand === -1
+              ? ' strand:-1 (-)'
+              : ` strand:${f.strand}`;
       lines.push(
-        `**Location:** ${escapeMarkdownInline(f.chromosome)}:${f.start}-${f.end}${f.strand != null ? ` strand:${f.strand} (${f.strand === -1 ? '-' : '+'})` : ''}`,
+        `**Location:** ${escapeMarkdownInline(f.chromosome)}:${f.start}-${f.end}${strandSuffix}`,
       );
       if (f.parentId) {
         lines.push(

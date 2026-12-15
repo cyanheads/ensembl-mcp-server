@@ -9,6 +9,7 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   createFetchMock,
   createInMemoryStorage,
+  createMockContext,
   type FetchMockHarness,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
@@ -141,21 +142,60 @@ describe('ensembl_get_sequence upstream requests', () => {
 });
 
 describe('ensembl_get_sequence region syntax and error mapping', () => {
-  const regionRow = (seq: string) => () =>
-    Response.json({ id: 'chromosome:GRCh38:1:1:1:1', molecule: 'dna', seq });
+  const regionRow =
+    (seq: string, coordId = 'chromosome:GRCh38:1:1:1:1') =>
+    () =>
+      Response.json({ id: coordId, molecule: 'dna', seq });
 
   it.each([
-    ['a chr-prefixed bare region', { id: 'chr13:32315086-32315100', species: 'homo_sapiens' }],
-    ['a dotted scaffold name', { id: 'GL000220.1:1-100', species: 'homo_sapiens' }],
-    ['a prefixed dotted scaffold name', { id: 'homo_sapiens:GL000220.1:1-100' }],
-    ['a zero start', { id: '1:0-100', species: 'homo_sapiens' }],
-    ['a single-base region (start equals end)', { id: '1:100-100', species: 'homo_sapiens' }],
-    ['zero-padded coordinates in order', { id: '1:0900-1000', species: 'homo_sapiens' }],
-  ])('forwards %s to the region endpoint unchanged', async (_label, args) => {
-    http.route({ match: SEQUENCE_REGION, respond: regionRow('ACGT') });
+    [
+      'a chr-prefixed bare region',
+      { id: 'chr13:32315086-32315100', species: 'homo_sapiens' },
+      'chromosome:GRCh38:13:32315086:32315100:1',
+      false,
+    ],
+    [
+      'a dotted scaffold name',
+      { id: 'GL000220.1:1-100', species: 'homo_sapiens' },
+      'scaffold:GRCh38:GL000220.1:1:100:1',
+      false,
+    ],
+    [
+      'a prefixed dotted scaffold name',
+      { id: 'homo_sapiens:GL000220.1:1-100' },
+      'scaffold:GRCh38:GL000220.1:1:100:1',
+      false,
+    ],
+    [
+      'a zero start',
+      { id: '1:0-100', species: 'homo_sapiens' },
+      'chromosome:GRCh38:1:1:100:1',
+      true,
+    ],
+    [
+      'a single-base region (start equals end)',
+      { id: '1:100-100', species: 'homo_sapiens' },
+      'chromosome:GRCh38:1:100:100:1',
+      false,
+    ],
+    [
+      'zero-padded coordinates in order',
+      { id: '1:0900-1000', species: 'homo_sapiens' },
+      'chromosome:GRCh38:1:900:1000:1',
+      false,
+    ],
+  ])('forwards %s to the region endpoint unchanged', async (_label, args, coordId, clipped) => {
+    http.route({ match: SEQUENCE_REGION, respond: regionRow('ACGT', coordId) });
     const result = await runToolContract(ensemblGetSequence, args);
     expect(result.isError).toBeUndefined();
     expect(result.structuredContent).toMatchObject({ type: 'genomic', seq: 'ACGT' });
+    if (clipped) {
+      expect((result.structuredContent as { notice?: string }).notice).toBe(
+        'Ensembl clipped requested region 1:0-100 to 1:1-100 using 1-based coordinates.',
+      );
+    } else {
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    }
     expect(http.calls).toHaveLength(1);
     const region = args.id.startsWith('homo_sapiens:')
       ? args.id.slice('homo_sapiens:'.length)
@@ -1029,5 +1069,672 @@ describe('ensembl_get_sequence windows through the service (issue #19)', () => {
       truncated: false,
     });
     expect(http.calls[0]?.request.url).toContain('expand_5prime=10&expand_3prime=10');
+  });
+});
+
+describe('ensembl_get_sequence resolved version (issue #87)', () => {
+  it('returns numeric version on both surfaces for a versioned stable ID (captured Ensembl 116)', async () => {
+    http.route({
+      match: SEQUENCE_ID,
+      respond: () =>
+        Response.json({
+          query: 'ENST00000380152',
+          id: 'ENST00000380152',
+          version: 8,
+          molecule: 'dna',
+          desc: null,
+          seq: 'AGAGGCGGAGCCGCTGTGG',
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000380152.7',
+      type: 'cdna',
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      id: 'ENST00000380152',
+      version: 8,
+      type: 'cdna',
+    });
+    expect(textOf(result)).toContain('**Version:** 8');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('omits version when Ensembl returns version: null (AT2G18790.1) or omits it (region)', async () => {
+    http.route(
+      {
+        match: SEQUENCE_ID,
+        respond: () =>
+          Response.json({
+            query: 'AT2G18790.1',
+            id: 'AT2G18790.1',
+            desc: null,
+            molecule: 'dna',
+            version: null,
+            seq: 'AAAAAAGTCGCAGAAA',
+          }),
+      },
+      {
+        match: SEQUENCE_REGION,
+        respond: () =>
+          Response.json({
+            id: 'chromosome:GRCh38:17:7668402:7668420:1',
+            molecule: 'dna',
+            seq: 'GATCACAGGTCTATCACCC',
+          }),
+      },
+    );
+    const plant = await runToolContract(ensemblGetSequence, { id: 'AT2G18790.1', type: 'cdna' });
+    expect(plant.isError).toBeUndefined();
+    expect(plant.structuredContent).not.toHaveProperty('version');
+    expect(textOf(plant)).not.toContain('**Version:**');
+
+    const region = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:17:7668402-7668420',
+    });
+    expect(region.isError).toBeUndefined();
+    expect(region.structuredContent).not.toHaveProperty('version');
+    expect(textOf(region)).not.toContain('**Version:**');
+  });
+});
+
+describe('ensembl_get_sequence exon cds/protein type_mismatch (issue #90)', () => {
+  it.each([
+    ['ENSE00003753508', 'protein', 'The type protein can not be use when retrieving an Exon'],
+    ['ENSE00003753508', 'cds', 'The type cds can not be use when retrieving an Exon'],
+    ['ENSMUSE00002195087', 'protein', 'The type protein can not be use when retrieving an Exon'],
+    ['ENSMUSE00002195087', 'cds', 'The type cds can not be use when retrieving an Exon'],
+  ])(
+    'classifies %s %s refusal as type_mismatch naming genomic and parentId',
+    async (id, type, error) => {
+      http.route({
+        match: SEQUENCE_ID,
+        respond: () => Response.json({ error }, { status: 400 }),
+      });
+      const result = await runToolContract(ensemblGetSequence, {
+        id,
+        type: type as 'protein' | 'cds',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32007,
+          data: { reason: 'type_mismatch', recovery: { hint: recoveryFor('type_mismatch') } },
+        },
+      });
+      const text = textOf(result);
+      expect(text).toContain('genomic');
+      expect(text).toContain('parentId');
+      expect(text).toContain('(reason type_mismatch)');
+      expect(http.calls).toHaveLength(1);
+    },
+  );
+
+  it.each(['genomic', 'cdna'] as const)(
+    'serves exon ENSE00003753508 %s unchanged (captured 114 bp)',
+    async (type) => {
+      const seq =
+        'CTCAAAAGTCTAGAGCCACCGTCCAGGGAGCAGGTAGCTGCTGGGCTCCGGGGACACTTTGCGTTCGGGCTGGGAGCGTGCTTTCCACGACGGTGACACGCTTCCCTGGATTGG';
+      http.route({
+        match: SEQUENCE_ID,
+        respond: () =>
+          Response.json({
+            id: 'ENSE00003753508',
+            desc: 'chromosome:GRCh38:17:7687377:7687490:-1',
+            molecule: 'dna',
+            version: 2,
+            query: 'ENSE00003753508',
+            seq,
+          }),
+      });
+      const result = await runToolContract(ensemblGetSequence, { id: 'ENSE00003753508', type });
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toMatchObject({
+        id: 'ENSE00003753508',
+        type,
+        length: 114,
+        version: 2,
+      });
+      expect(http.calls).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ['ENSE99999999999', "ID 'ENSE99999999999' not found"],
+    [
+      'can_not_be_use_when_retrieving_an_Exon',
+      "ID 'can not be use when retrieving an Exon' not found",
+    ],
+  ])('keeps not_found for unknown or echoed exon refusal %s', async (id, error) => {
+    http.route({
+      match: SEQUENCE_ID,
+      respond: () => Response.json({ error }, { status: 400 }),
+    });
+    const result = await runToolContract(ensemblGetSequence, { id, type: 'protein' });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: -32001, data: { reason: 'not_found' } },
+    });
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('matches worst-case exon refusal shapes in linear time (5k to 320k)', async () => {
+    const shapes = [
+      (size: number) => 'can   '.repeat(Math.ceil(size / 6)).slice(0, size),
+      (size: number) => `${'§1 x'.repeat(Math.ceil(size / 4)).slice(0, size)}\ny`,
+      (size: number) => '  \r\n'.repeat(Math.ceil(size / 4)).slice(0, size),
+    ];
+    const measure = async (size: number) => {
+      const start = process.threadCpuUsage();
+      for (const build of shapes) {
+        const error = build(size);
+        http.route({
+          match: SEQUENCE_ID,
+          once: true,
+          respond: () => Response.json({ error }, { status: 400 }),
+        });
+        const res = await runToolContract(ensemblGetSequence, {
+          id: 'ENSE00003753508',
+          type: 'protein',
+        });
+        expect(res.structuredContent).toMatchObject({ error: { code: -32007 } });
+      }
+      const used = process.threadCpuUsage(start);
+      return used.user + used.system;
+    };
+    await measure(5_000);
+    const small = await measure(5_000);
+    const large = await measure(320_000);
+    expect(large / Math.max(small, 1)).toBeLessThan(256);
+    expect(large).toBeLessThan(250_000);
+  });
+});
+
+describe('ensembl_get_sequence clipped intervals, N-padding, and zero-end guard (issue #77)', () => {
+  const ASSEMBLY_REGION = /^https:\/\/rest\.ensembl\.org\/info\/assembly\/[^/]+\/[^/?]+$/;
+  const LOOKUP_ID = /^https:\/\/rest\.ensembl\.org\/lookup\/id\//;
+
+  it('discloses start-0 clipping on MT:0-40 with 0 extra upstream requests', async () => {
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () =>
+        Response.json({
+          query: 'MT:0-40',
+          id: 'chromosome:GRCh38:MT:1:40:1',
+          seq: 'GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCT',
+          molecule: 'dna',
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, { id: 'homo_sapiens:MT:0-40' });
+    expect(result.isError).toBeUndefined();
+    const sc = result.structuredContent as { length: number; notice?: string };
+    expect(sc.length).toBe(40);
+    expect(sc.notice).toBe(
+      'Ensembl clipped requested region MT:0-40 to MT:1-40 using 1-based coordinates.',
+    );
+    expect(textOf(result)).toContain(`> ${sc.notice}`);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('discloses start-0 clipping on MT:0-16569 with 0 extra upstream requests', async () => {
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () =>
+        Response.json({
+          query: 'MT:0-16569',
+          id: 'chromosome:GRCh38:MT:1:16569:1',
+          seq: dna(16_569),
+          molecule: 'dna',
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:0-16569',
+      max_length: 0,
+    });
+    expect(result.isError).toBeUndefined();
+    const sc = result.structuredContent as { length: number; notice?: string };
+    expect(sc.length).toBe(16_569);
+    expect(sc.notice).toBe(
+      'Ensembl clipped requested region MT:0-16569 to MT:1-16569 using 1-based coordinates.',
+    );
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('discloses end clipping on MT:16560-16600 naming 16560-16569 and MT length 16,569 with 0 extra requests', async () => {
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () =>
+        Response.json({
+          query: 'MT:16560-16600',
+          id: 'chromosome:GRCh38:MT:16560:16569:1',
+          seq: 'CATCACGATG',
+          molecule: 'dna',
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, { id: 'homo_sapiens:MT:16560-16600' });
+    expect(result.isError).toBeUndefined();
+    const sc = result.structuredContent as { length: number; seq: string; notice?: string };
+    expect(sc.seq).toBe('CATCACGATG');
+    expect(sc.length).toBe(10);
+    expect(sc.notice).toBe(
+      'Ensembl clipped requested region MT:16560-16600 to MT:16560-16569 using 1-based coordinates (MT length is 16,569 bp).',
+    );
+    expect(textOf(result)).toContain(`> ${sc.notice}`);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('discloses trailing N padding on MT:16565-16569 + expand_3prime: 5 and caches MT length', async () => {
+    http.route(
+      {
+        match: SEQUENCE_REGION,
+        respond: () =>
+          Response.json({
+            query: 'MT:16565-16569',
+            seq: 'CGATGNNNNN',
+            id: 'chromosome:GRCh38:MT:16565:16574:1',
+            molecule: 'dna',
+          }),
+      },
+      {
+        match: ASSEMBLY_REGION,
+        respond: () =>
+          Response.json({
+            is_chromosome: 1,
+            length: 16569,
+            assembly_exception_type: 'REF',
+            coordinate_system: 'chromosome',
+            assembly_name: 'GRCh38',
+            is_circular: 0,
+          }),
+      },
+    );
+    const first = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:16565-16569',
+      expand_3prime: 5,
+    });
+    const sc = first.structuredContent as { notice?: string };
+    expect(sc.notice).toBe(
+      'Flank expansion extended past the bounds of MT (MT length is 16,569 bp): 5 returned bases are N padding (5 trailing N), included in length.',
+    );
+    expect(textOf(first)).toContain(`> ${sc.notice}`);
+    expect(http.calls).toHaveLength(2);
+
+    const second = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:16565-16569',
+      expand_3prime: 5,
+    });
+    expect((second.structuredContent as { notice?: string }).notice).toBe(sc.notice);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('discloses both clipping and 5 trailing N on MT:16560-16600 + expand_3prime: 5 with 0 extra requests', async () => {
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () =>
+        Response.json({
+          query: 'MT:16560-16600',
+          seq: 'CATCACGATGNNNNN',
+          molecule: 'dna',
+          id: 'chromosome:GRCh38:MT:16560:16574:1',
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:16560-16600',
+      expand_3prime: 5,
+    });
+    const sc = result.structuredContent as { notice?: string };
+    expect(sc.notice).toBe(
+      'Ensembl clipped requested region MT:16560-16600 to MT:16560-16569 using 1-based coordinates (MT length is 16,569 bp). ' +
+        'Flank expansion extended past the bounds of MT (MT length is 16,569 bp): 5 returned bases are N padding (5 trailing N), included in length.',
+    );
+    expect(textOf(result)).toContain(`> ${sc.notice}`);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('discloses strand-aware trailing N on MT:1-5:-1 + expand_3prime: 5 with 0 extra requests', async () => {
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () =>
+        Response.json({
+          id: 'chromosome:GRCh38:MT:-4:5:-1',
+          seq: 'TGATCNNNNN',
+          query: 'MT:1-5:-1',
+          molecule: 'dna',
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:1-5:-1',
+      expand_3prime: 5,
+    });
+    const sc = result.structuredContent as { notice?: string };
+    expect(sc.notice).toBe(
+      'Flank expansion extended past the bounds of MT: 5 returned bases are N padding (5 trailing N), included in length.',
+    );
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('adds no notice for in-range reverse flank MT:16565-16569:-1 + expand_3prime: 5 with 0 extra requests', async () => {
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () =>
+        Response.json({
+          id: 'chromosome:GRCh38:MT:16560:16569:-1',
+          seq: 'CATCGTGATG',
+          query: 'MT:16565-16569:-1',
+          molecule: 'dna',
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:16565-16569:-1',
+      expand_3prime: 5,
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('discloses strand-aware leading N on MT:16565-16569:-1 + expand_5prime: 5', async () => {
+    http.route(
+      {
+        match: SEQUENCE_REGION,
+        respond: () =>
+          Response.json({
+            molecule: 'dna',
+            query: 'MT:16565-16569:-1',
+            seq: 'NNNNNCATCG',
+            id: 'chromosome:GRCh38:MT:16565:16574:-1',
+          }),
+      },
+      {
+        match: ASSEMBLY_REGION,
+        respond: () => Response.json({ length: 16569, assembly_name: 'GRCh38' }),
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:16565-16569:-1',
+      expand_5prime: 5,
+    });
+    expect((result.structuredContent as { notice?: string }).notice).toBe(
+      'Flank expansion extended past the bounds of MT (MT length is 16,569 bp): 5 returned bases are N padding (5 leading N), included in length.',
+    );
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('discloses 424 leading N on stable ID ENSG00000210049 + expand_5prime: 1000 with 0 extra requests (and composes with windowing)', async () => {
+    const seq = `${'N'.repeat(424)}${dna(647)}`;
+    http.route({
+      match: SEQUENCE_ID,
+      respond: () =>
+        Response.json({
+          desc: 'chromosome:GRCh38:MT:-423:647:1',
+          id: 'ENSG00000210049',
+          seq,
+          molecule: 'dna',
+          version: 1,
+          query: 'ENSG00000210049',
+        }),
+    });
+    const full = await runToolContract(ensemblGetSequence, {
+      id: 'ENSG00000210049',
+      expand_5prime: 1000,
+    });
+    expect((full.structuredContent as { notice?: string; version?: number }).notice).toBe(
+      'Flank expansion extended past the bounds of MT: 424 returned bases are N padding (424 leading N), included in length.',
+    );
+    expect((full.structuredContent as { version?: number }).version).toBe(1);
+    expect(http.calls).toHaveLength(1);
+
+    const windowed = await runToolContract(ensemblGetSequence, {
+      id: 'ENSG00000210049',
+      expand_5prime: 1000,
+      max_length: 100,
+    });
+    const notice = (windowed.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('424 returned bases are N padding (424 leading N)');
+    expect(notice).toContain('Showing 100 of 1,071 characters');
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('discloses 454 leading N on reverse-strand stable ID ENSG00000210196 + expand_5prime: 1000', async () => {
+    const seq = `${'N'.repeat(454)}${dna(614)}`;
+    http.route(
+      {
+        match: SEQUENCE_ID,
+        respond: () =>
+          Response.json({
+            desc: 'chromosome:GRCh38:MT:15956:17023:-1',
+            id: 'ENSG00000210196',
+            seq,
+            version: 2,
+            molecule: 'dna',
+            query: 'ENSG00000210196',
+          }),
+      },
+      {
+        match: LOOKUP_ID,
+        respond: () =>
+          Response.json({
+            id: 'ENSG00000210196',
+            object_type: 'Gene',
+            species: 'homo_sapiens',
+            seq_region_name: 'MT',
+          }),
+      },
+      {
+        match: ASSEMBLY_REGION,
+        respond: () => Response.json({ length: 16569, assembly_name: 'GRCh38' }),
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENSG00000210196',
+      expand_5prime: 1000,
+    });
+    expect((result.structuredContent as { notice?: string }).notice).toBe(
+      'Flank expansion extended past the bounds of MT (MT length is 16,569 bp): 454 returned bases are N padding (454 leading N), included in length.',
+    );
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('emits NO padding notice for in-range Ns (chr17:1-100 + expand_3prime: 5)', async () => {
+    http.route(
+      {
+        match: SEQUENCE_REGION,
+        respond: () =>
+          Response.json({
+            molecule: 'dna',
+            seq: 'N'.repeat(105),
+            id: 'chromosome:GRCh38:17:1:105:1',
+            query: 'chr17:1-100',
+          }),
+      },
+      {
+        match: ASSEMBLY_REGION,
+        respond: () =>
+          Response.json({
+            length: 83257441,
+            assembly_name: 'GRCh38',
+            coordinate_system: 'chromosome',
+          }),
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:chr17:1-100',
+      expand_3prime: 5,
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(http.calls).toHaveLength(2);
+    expect(http.calls[1]?.request.url).toBe(
+      'https://rest.ensembl.org/info/assembly/homo_sapiens/17',
+    );
+  });
+
+  it.each([
+    { id: 'homo_sapiens:MT:0-0' },
+    { id: 'MT:00-00', species: 'homo_sapiens' },
+    { id: 'MT:0..0', species: 'homo_sapiens' },
+    { id: 'chrM:0-0', species: 'homo_sapiens' },
+  ])('rejects zero-end region %j as invalid_region with 0 upstream requests', async (args) => {
+    const result = await runToolContract(ensemblGetSequence, args);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: { reason: 'invalid_region', recovery: { hint: recoveryFor('invalid_region') } },
+      },
+    });
+    expect(textOf(result)).toContain('end coordinate of 0');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('degrades gracefully without padding notice when right-end lookup fails, and propagates caller cancellation directly', async () => {
+    http.route(
+      {
+        match: SEQUENCE_REGION,
+        respond: () =>
+          Response.json({
+            query: 'MT:16565-16569',
+            seq: 'CGATGNNNNN',
+            id: 'chromosome:GRCh38:MT:16565:16574:1',
+            molecule: 'dna',
+          }),
+      },
+      {
+        match: ASSEMBLY_REGION,
+        once: true,
+        respond: () => Response.json({ error: 'Upstream unavailable' }, { status: 400 }),
+      },
+    );
+    const degraded = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:MT:16565-16569',
+      expand_3prime: 5,
+    });
+    expect(degraded.isError).toBeUndefined();
+    expect(degraded.structuredContent).toMatchObject({ seq: 'CGATGNNNNN', length: 10 });
+    expect(degraded.structuredContent).not.toHaveProperty('notice');
+
+    const controller = new AbortController();
+    let fetchSignal: AbortSignal | undefined;
+    http.route({
+      match: ASSEMBLY_REGION,
+      respond: (req) => {
+        fetchSignal = req.signal;
+        controller.abort();
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      },
+    });
+    const ctx = createMockContext({
+      errors: ensemblGetSequence.errors,
+      signal: controller.signal,
+    });
+    const input = ensemblGetSequence.input.parse({
+      id: 'homo_sapiens:MT:16565-16569',
+      expand_3prime: 5,
+    });
+    await expect(ensemblGetSequence.handler(input, ctx)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(fetchSignal?.aborted).toBe(true);
+  });
+
+  it('discloses right-end flank N padding for Exon stable IDs by reading species regardless of object_type', async () => {
+    http.route(
+      {
+        match: SEQUENCE_ID,
+        respond: () =>
+          Response.json({
+            id: 'ENSE00001439224',
+            desc: 'chromosome:GRCh38:MT:16565:16574:1',
+            seq: 'CGATGNNNNN',
+            molecule: 'dna',
+            version: 1,
+          }),
+      },
+      {
+        match: LOOKUP_ID,
+        respond: () =>
+          Response.json({
+            id: 'ENSE00001439224',
+            object_type: 'Exon',
+            species: 'homo_sapiens',
+          }),
+      },
+      {
+        match: ASSEMBLY_REGION,
+        respond: () =>
+          Response.json({
+            length: 16569,
+            assembly_name: 'GRCh38',
+            coordinate_system: 'chromosome',
+          }),
+      },
+    );
+
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENSE00001439224',
+      type: 'genomic',
+      expand_3prime: 5,
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      seq: 'CGATGNNNNN',
+      length: 10,
+      notice: expect.stringContaining('5 returned bases are N padding (5 trailing N)'),
+    });
+    expect(textOf(result)).toContain('5 trailing N');
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('degrades stable-ID right-end /lookup/id 503 in 1 unretried call and propagates caller cancellation directly', async () => {
+    http.route(
+      {
+        match: SEQUENCE_ID,
+        respond: () =>
+          Response.json({
+            id: 'ENSG00000210196',
+            desc: 'chromosome:GRCh38:MT:16565:16574:-1',
+            seq: 'NNNNNCATCG',
+            molecule: 'dna',
+            version: 2,
+          }),
+      },
+      {
+        match: LOOKUP_ID,
+        once: true,
+        respond: () => new Response('<html>503 Service Unavailable</html>', { status: 503 }),
+      },
+    );
+
+    const degraded = await runToolContract(ensemblGetSequence, {
+      id: 'ENSG00000210196',
+      expand_5prime: 5,
+    });
+    expect(degraded.isError).toBeUndefined();
+    expect(degraded.structuredContent).toMatchObject({ seq: 'NNNNNCATCG', length: 10 });
+    expect(degraded.structuredContent).not.toHaveProperty('notice');
+    // Exactly 1 /sequence/id + 1 unretried /lookup/id (never 4 retries).
+    expect(http.calls).toHaveLength(2);
+
+    const controller = new AbortController();
+    let lookupSignal: AbortSignal | undefined;
+    http.route({
+      match: LOOKUP_ID,
+      respond: (req) => {
+        lookupSignal = req.signal;
+        controller.abort();
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      },
+    });
+    const ctx = createMockContext({
+      errors: ensemblGetSequence.errors,
+      signal: controller.signal,
+    });
+    const input = ensemblGetSequence.input.parse({
+      id: 'ENSG00000210196',
+      expand_5prime: 5,
+    });
+    await expect(ensemblGetSequence.handler(input, ctx)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(lookupSignal?.aborted).toBe(true);
   });
 });

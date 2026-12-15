@@ -9,6 +9,7 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   createFetchMock,
   createInMemoryStorage,
+  createMockContext,
   type FetchMockHarness,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
@@ -18,6 +19,32 @@ import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 
 const OVERLAP = /^https:\/\/rest\.ensembl\.org\/overlap\/region\//;
 const ASSEMBLY = /^https:\/\/rest\.ensembl\.org\/info\/assembly\//;
+const ASSEMBLY_SPECIES = /^https:\/\/rest\.ensembl\.org\/info\/assembly\/[^/?]+$/;
+const ASSEMBLY_REGION = /^https:\/\/rest\.ensembl\.org\/info\/assembly\/[^/]+\/[^/?]+$/;
+
+/** Realistic captured region lengths for strict-mock tests. */
+const REGION_LENGTHS: Record<string, number> = {
+  '1': 248_956_422,
+  '11': 135_086_622,
+  '13': 114_364_328,
+  '17': 83_257_441,
+  MT: 16_569,
+  chrMT: 16_569,
+  CHRM: 16_569,
+  chrM: 19_524,
+};
+
+const routeRegionInfo = () =>
+  http.route({
+    match: ASSEMBLY_REGION,
+    respond: (request) => {
+      const name = decodeURIComponent(new URL(request.url).pathname.split('/')[4] ?? '');
+      return Response.json({
+        length: REGION_LENGTHS[name] ?? 248_956_422,
+        assembly_name: 'GRCh38',
+      });
+    },
+  });
 
 const geneRow = {
   id: 'ENSG00000244734',
@@ -110,6 +137,7 @@ describe('ensembl_query_region upstream requests', () => {
 
   it('keeps a matching filtered region free of empty-result guidance', async () => {
     http.route({ match: OVERLAP, respond: () => Response.json([geneRow]) });
+    routeRegionInfo();
     const result = await runToolContract(ensemblQueryRegion, {
       species: 'homo_sapiens',
       region: '11:5225000-5230000',
@@ -138,6 +166,7 @@ describe('ensembl_query_region upstream requests', () => {
           variationRow('rs1847579731', 5226991),
         ]),
     });
+    routeRegionInfo();
     const result = await runToolContract(ensemblQueryRegion, {
       species: 'homo_sapiens',
       region: '11:5226990-5227020',
@@ -160,6 +189,7 @@ describe('ensembl_query_region upstream requests', () => {
       match: OVERLAP,
       respond: () => Response.json([gene('G3', 300), gene('G1', 100), gene('G2', 200)]),
     });
+    routeRegionInfo();
     const args = { species: 'homo_sapiens', region: '11:1-1000', max_results: 2 };
 
     const first = await runToolContract(ensemblQueryRegion, args);
@@ -173,38 +203,58 @@ describe('ensembl_query_region upstream requests', () => {
     expect(second.structuredContent).toMatchObject({ totalCount: 3 });
     expect(second.structuredContent).not.toHaveProperty('nextOffset');
     expect(requests(OVERLAP)).toBe(2);
-    for (const call of http.calls) {
+    expect(requests(ASSEMBLY_REGION)).toBe(1);
+    for (const call of http.calls.filter((c) => OVERLAP.test(c.request.url))) {
       const params = new URL(call.request.url).searchParams;
       expect([...params.keys()]).toEqual(['feature']);
     }
   });
 
-  it('makes exactly one request when a feature row carries its assembly (issue #23)', async () => {
+  it('skips species-default assembly lookup when a feature row carries its assembly and caches region info (issue #23)', async () => {
     http.route({ match: OVERLAP, respond: () => Response.json([geneRow]) });
-    const result = await runToolContract(ensemblQueryRegion, {
-      species: 'homo_sapiens',
-      region: '11:5225000-5230000',
-    });
-    expect(result.structuredContent).toMatchObject({ assemblyName: 'GRCh38', totalCount: 1 });
-    expect(http.calls).toHaveLength(1);
-    expect(requests(ASSEMBLY)).toBe(0);
+    routeRegionInfo();
+    const args = { species: 'homo_sapiens', region: '11:5225000-5230000' };
+    const first = await runToolContract(ensemblQueryRegion, args);
+    const second = await runToolContract(ensemblQueryRegion, args);
+    expect(first.structuredContent).toMatchObject({ assemblyName: 'GRCh38', totalCount: 1 });
+    expect(second.structuredContent).toMatchObject({ assemblyName: 'GRCh38', totalCount: 1 });
+    expect(requests(OVERLAP)).toBe(2);
+    expect(requests(ASSEMBLY_REGION)).toBe(1);
+    expect(requests(ASSEMBLY_SPECIES)).toBe(0);
   });
 
-  it('looks up the species default once per process for regulatory-only results (issue #23)', async () => {
+  it('reuses cached region info assemblyName for parsed regulatory-only results and falls back to species default once per process for unparsed ones (issue #23)', async () => {
     http.route(
       { match: OVERLAP, respond: () => Response.json([regulatoryRow]) },
-      { match: ASSEMBLY, respond: () => Response.json(assemblyInfo) },
+      { match: ASSEMBLY_SPECIES, respond: () => Response.json(assemblyInfo) },
     );
-    const args = { species: 'homo_sapiens', region: '1:999000-1002000', feature: ['regulatory'] };
+    routeRegionInfo();
+    const parsedArgs = {
+      species: 'homo_sapiens',
+      region: '1:999000-1002000',
+      feature: ['regulatory'],
+    };
 
-    const first = await runToolContract(ensemblQueryRegion, args as never);
-    const second = await runToolContract(ensemblQueryRegion, args as never);
-
+    const first = await runToolContract(ensemblQueryRegion, parsedArgs as never);
+    const second = await runToolContract(ensemblQueryRegion, parsedArgs as never);
     expect(first.structuredContent).toMatchObject({ assemblyName: 'GRCh38' });
     expect(second.structuredContent).toMatchObject({ assemblyName: 'GRCh38' });
-    expect(requests(OVERLAP)).toBe(2);
-    expect(requests(ASSEMBLY)).toBe(1);
-    expect(http.calls.find((c) => ASSEMBLY.test(c.request.url))?.request.url).toBe(
+    expect(requests(ASSEMBLY_REGION)).toBe(1);
+    expect(requests(ASSEMBLY_SPECIES)).toBe(0);
+
+    // Unparsed comma-grouped regulatory region falls back to /info/assembly/{species}, cached once.
+    const unparsedArgs = {
+      species: 'homo_sapiens',
+      region: '1:999,000-1,002,000',
+      feature: ['regulatory'],
+    };
+    const u1 = await runToolContract(ensemblQueryRegion, unparsedArgs as never);
+    const u2 = await runToolContract(ensemblQueryRegion, unparsedArgs as never);
+    expect(u1.structuredContent).toMatchObject({ assemblyName: 'GRCh38' });
+    expect(u2.structuredContent).toMatchObject({ assemblyName: 'GRCh38' });
+    expect(requests(OVERLAP)).toBe(4);
+    expect(requests(ASSEMBLY_SPECIES)).toBe(1);
+    expect(http.calls.find((c) => ASSEMBLY_SPECIES.test(c.request.url))?.request.url).toBe(
       'https://rest.ensembl.org/info/assembly/homo_sapiens',
     );
   });
@@ -213,12 +263,17 @@ describe('ensembl_query_region upstream requests', () => {
     http.route(
       { match: OVERLAP, respond: () => Response.json([]) },
       {
-        // A 400 envelope is not retried, so the first call's lookup fails outright.
-        match: ASSEMBLY,
+        // Region info fails without caching, so assembly falls back to the species endpoint.
+        match: ASSEMBLY_REGION,
+        respond: () => Response.json({ error: 'Region info unavailable' }, { status: 400 }),
+      },
+      {
+        // A 400 envelope is not retried, so the first call's species lookup fails outright.
+        match: ASSEMBLY_SPECIES,
         once: true,
         respond: () => Response.json({ error: 'Something went wrong upstream' }, { status: 400 }),
       },
-      { match: ASSEMBLY, respond: () => Response.json(assemblyInfo) },
+      { match: ASSEMBLY_SPECIES, respond: () => Response.json(assemblyInfo) },
     );
     const args = { species: 'homo_sapiens', region: '13:1000-2000' };
 
@@ -228,11 +283,11 @@ describe('ensembl_query_region upstream requests', () => {
     expect(structured.assemblyName).toBeUndefined();
     expect(structured.notice).toContain('intergenic');
     expect(structured.notice).toContain('could not be resolved');
-    expect(requests(ASSEMBLY)).toBe(1);
+    expect(requests(ASSEMBLY_SPECIES)).toBe(1);
 
     const recovered = await runToolContract(ensemblQueryRegion, args);
     expect(recovered.structuredContent).toMatchObject({ assemblyName: 'GRCh38' });
-    expect(requests(ASSEMBLY)).toBe(2);
+    expect(requests(ASSEMBLY_SPECIES)).toBe(2);
   });
 
   it('propagates a cancellation during the fallback as a failure (issue #23)', async () => {
@@ -341,19 +396,21 @@ describe('ensembl_query_region upstream requests', () => {
   );
 
   it.each([
-    '1:100-100',
-    '1:100..500',
-    '1:100-500:-1',
-    'MT:1-100',
-    'MT:16000',
-    '1:1,000,000-1,001,000',
-    'chrMT:1-100',
-  ])('forwards %s unchanged (issue #31)', async (region) => {
+    ['1:100-100', true],
+    ['1:100..500', true],
+    ['1:100-500:-1', true],
+    ['MT:1-100', true],
+    ['MT:16000', false],
+    ['1:1,000,000-1,001,000', false],
+    ['chrMT:1-100', true],
+  ])('forwards %s unchanged (issue #31)', async (region, isParsed) => {
     http.route({ match: OVERLAP, respond: () => Response.json([geneRow]) });
+    routeRegionInfo();
     const result = await runToolContract(ensemblQueryRegion, { species: 'homo_sapiens', region });
     expect(result.isError).toBeUndefined();
     expect(result.structuredContent).toMatchObject({ region, totalCount: 1 });
-    expect(http.calls).toHaveLength(1);
+    expect(requests(OVERLAP)).toBe(1);
+    expect(requests(ASSEMBLY_REGION)).toBe(isParsed ? 1 : 0);
     expect(http.calls[0]?.request.url).toBe(
       `https://rest.ensembl.org/overlap/region/homo_sapiens/${encodeURIComponent(region)}?feature=gene`,
     );
@@ -385,6 +442,7 @@ describe('ensembl_query_region upstream requests', () => {
       'reads the prefix of %s as the species and forwards the region without it',
       async (region, extra, species, forwarded) => {
         http.route({ match: OVERLAP, respond: () => Response.json([geneRow]) });
+        routeRegionInfo();
         const result = await runToolContract(ensemblQueryRegion, { region, ...extra });
         expect(result.isError).toBeUndefined();
         expect(result.structuredContent).toMatchObject({
@@ -393,7 +451,10 @@ describe('ensembl_query_region upstream requests', () => {
           totalCount: 1,
         });
         expect(textOf(result)).toContain(`## Genomic Region: ${species} ${forwarded}`);
-        expect(http.calls.map((c) => c.request.url)).toEqual([overlapUrl(species, forwarded)]);
+        expect(
+          http.calls.filter((c) => OVERLAP.test(c.request.url)).map((c) => c.request.url),
+        ).toEqual([overlapUrl(species, forwarded)]);
+        expect(requests(ASSEMBLY_REGION)).toBe(1);
       },
     );
 
@@ -499,7 +560,11 @@ describe('ensembl_query_region upstream requests', () => {
               .map(decodeURIComponent);
             const synonyms = RESOLVED[`${species}/${name}`];
             return synonyms
-              ? Response.json({ synonyms: synonyms.map((n) => ({ dbname: 'INSDC', name: n })) })
+              ? Response.json({
+                  length: REGION_LENGTHS[name] ?? 16_569,
+                  assembly_name: species === 'drosophila_melanogaster' ? 'BDGP6.54' : 'GRCh38',
+                  synonyms: synonyms.map((n) => ({ dbname: 'INSDC', name: n })),
+                })
               : Response.json({ error: `No slice found for location ${name}` }, { status: 400 });
           },
         },
@@ -688,5 +753,223 @@ describe('ensembl_query_region upstream requests', () => {
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
     expect(http.calls).toHaveLength(0);
+  });
+
+  describe('regulatory strand 0 formatting (issue #76)', () => {
+    it('renders captured regulatory strand 0 without (+) while keeping strand 1 (+) and numeric strand', async () => {
+      const capturedRows = [
+        {
+          id: 'ENSR17_952ZP',
+          feature_type: 'regulatory',
+          seq_region_name: '17',
+          start: 7650436,
+          end: 7650936,
+          strand: 0,
+          description: 'promoter',
+        },
+        {
+          id: 'ENSR17_53RPQ5',
+          feature_type: 'regulatory',
+          seq_region_name: '17',
+          start: 7673418,
+          end: 7673439,
+          strand: 1,
+          description: 'CTCF_binding_site',
+        },
+      ];
+      http.route(
+        { match: OVERLAP, respond: () => Response.json(capturedRows) },
+        {
+          match: /^https:\/\/rest\.ensembl\.org\/info\/assembly\/homo_sapiens\/17$/,
+          respond: () => Response.json({ length: 83257441, assembly_name: 'GRCh38' }),
+        },
+        { match: ASSEMBLY, respond: () => Response.json(assemblyInfo) },
+      );
+      const result = await runToolContract(ensemblQueryRegion, {
+        region: 'homo_sapiens:17:7650000-7700000',
+        feature: ['regulatory'],
+      });
+      expect(result.isError).toBeUndefined();
+      const sc = result.structuredContent as {
+        features: Array<{ id?: string; strand?: number }>;
+      };
+      expect(sc.features.find((f) => f.id === 'ENSR17_952ZP')?.strand).toBe(0);
+      expect(sc.features.find((f) => f.id === 'ENSR17_53RPQ5')?.strand).toBe(1);
+      const text = textOf(result);
+      expect(text).toContain('**Location:** 17:7650436-7650936 strand:0\n');
+      expect(text).not.toContain('strand:0 (+)');
+      expect(text).toContain('**Location:** 17:7673418-7673439 strand:1 (+)');
+    });
+  });
+
+  describe('biotype trimming (issue #75)', () => {
+    it('forwards trimmed biotype and treats whitespace-only biotype as omitted', async () => {
+      http.route(
+        { match: OVERLAP, respond: () => Response.json([geneRow]) },
+        {
+          match: /^https:\/\/rest\.ensembl\.org\/info\/assembly\/homo_sapiens\/11$/,
+          respond: () => Response.json({ length: 135086622, assembly_name: 'GRCh38' }),
+        },
+      );
+      await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region: '11:5225000-5230000',
+        biotype: ' lncRNA ',
+      });
+      expect(new URL(http.calls[0]!.request.url).searchParams.get('biotype')).toBe('lncRNA');
+
+      const before = http.calls.length;
+      const blank = await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region: '11:5225000-5230000',
+        feature: ['variation'],
+        biotype: '   ',
+      });
+      expect(new URL(http.calls[before]!.request.url).searchParams.has('biotype')).toBe(false);
+      expect(blank.structuredContent).not.toHaveProperty('notice');
+    });
+  });
+
+  describe('clipped intervals and zero-end guard (issue #77)', () => {
+    const MT_INFO = {
+      is_chromosome: 1,
+      length: 16569,
+      assembly_exception_type: 'REF',
+      coordinate_system: 'chromosome',
+      assembly_name: 'GRCh38',
+      is_circular: 0,
+    };
+
+    it('discloses start-0 and past-end clipping and caches MT length once per process', async () => {
+      http.route(
+        { match: OVERLAP, respond: () => Response.json([geneRow]) },
+        {
+          match: /^https:\/\/rest\.ensembl\.org\/info\/assembly\/homo_sapiens\/MT$/,
+          respond: () => Response.json(MT_INFO),
+        },
+      );
+      const startClip = await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region: 'MT:0-40',
+      });
+      expect((startClip.structuredContent as { notice?: string }).notice).toBe(
+        'Ensembl clipped requested region MT:0-40 to MT:1-40 using 1-based coordinates (MT length is 16,569 bp).',
+      );
+      expect(textOf(startClip)).toContain('Ensembl clipped requested region MT:0-40 to MT:1-40');
+
+      const endClip = await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region: 'MT:16560-16600',
+      });
+      expect((endClip.structuredContent as { notice?: string }).notice).toBe(
+        'Ensembl clipped requested region MT:16560-16600 to MT:16560-16569 using 1-based coordinates (MT length is 16,569 bp).',
+      );
+
+      const inRange = await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region: 'MT:1-16569',
+      });
+      expect(inRange.structuredContent).not.toHaveProperty('notice');
+
+      // 3 overlap calls + 1 cached /info/assembly/homo_sapiens/MT call.
+      expect(requests(OVERLAP)).toBe(3);
+      expect(requests(ASSEMBLY)).toBe(1);
+    });
+
+    it('discloses clipping on an empty past-end result and on MT:1-5000001', async () => {
+      http.route(
+        { match: OVERLAP, respond: () => Response.json([]) },
+        {
+          match: /^https:\/\/rest\.ensembl\.org\/info\/assembly\/homo_sapiens\/MT$/,
+          respond: () => Response.json(MT_INFO),
+        },
+      );
+      const emptyClip = await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region: 'MT:16560-16600',
+      });
+      const notice = (emptyClip.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('No gene features found');
+      expect(notice).toContain('Ensembl clipped requested region MT:16560-16600 to MT:16560-16569');
+      expect(textOf(emptyClip)).toContain(`> ${notice}`);
+
+      const huge = await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region: 'MT:1-5000001',
+      });
+      expect((huge.structuredContent as { notice?: string }).notice).toContain(
+        'Ensembl clipped requested region MT:1-5000001 to MT:1-16569 using 1-based coordinates (MT length is 16,569 bp).',
+      );
+    });
+
+    it.each(['MT:0-0', 'MT:00-00', 'MT:0..0', 'homo_sapiens:MT:0-0', 'chrM:0-0'])(
+      'rejects %s locally as invalid_region with 0 upstream requests',
+      async (region) => {
+        const result = await runToolContract(ensemblQueryRegion, {
+          species: 'homo_sapiens',
+          region,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32007,
+            data: { reason: 'invalid_region', recovery: { hint: invalidRegion().recovery } },
+          },
+        });
+        expect(textOf(result)).toContain('end coordinate of 0');
+        expect(http.calls).toHaveLength(0);
+      },
+    );
+
+    it('classifies Ensembl negative-or-0-end refusal for unparsed region MT:0,000-0,000 as invalid_region', async () => {
+      http.route({
+        match: OVERLAP,
+        respond: () =>
+          Response.json(
+            {
+              error:
+                'Cannot request negative or 0 end indexes through this interface. Given 0 but expected something greater than 0',
+            },
+            { status: 400 },
+          ),
+      });
+      const result = await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region: 'MT:0,000-0,000',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32007, data: { reason: 'invalid_region' } },
+      });
+      expect(http.calls).toHaveLength(1);
+    });
+
+    it('propagates caller cancellation during getRegionInfo directly', async () => {
+      const controller = new AbortController();
+      let fetchSignal: AbortSignal | undefined;
+      http.route(
+        { match: OVERLAP, respond: () => Response.json([geneRow]) },
+        {
+          match: /^https:\/\/rest\.ensembl\.org\/info\/assembly\/homo_sapiens\/MT$/,
+          respond: (req) => {
+            fetchSignal = req.signal;
+            controller.abort();
+            throw new DOMException('The operation was aborted.', 'AbortError');
+          },
+        },
+      );
+      const ctx = createMockContext({
+        errors: ensemblQueryRegion.errors,
+        signal: controller.signal,
+      });
+      const input = ensemblQueryRegion.input.parse({
+        species: 'homo_sapiens',
+        region: 'MT:0-40',
+      });
+      await expect(ensemblQueryRegion.handler(input, ctx)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      expect(fetchSignal?.aborted).toBe(true);
+    });
   });
 });

@@ -18,12 +18,14 @@ import type { OverlapFeature } from '@/services/ensembl/types.js';
 
 const mockQueryRegion = vi.fn();
 const mockGetDefaultAssemblyName = vi.fn();
+const mockGetRegionInfo = vi.fn();
 const { mockCounterAdd } = vi.hoisted(() => ({ mockCounterAdd: vi.fn() }));
 
 vi.mock('@/services/ensembl/ensembl-service.js', () => ({
   getEnsemblService: () => ({
     queryRegion: mockQueryRegion,
     getDefaultAssemblyName: mockGetDefaultAssemblyName,
+    getRegionInfo: mockGetRegionInfo,
   }),
 }));
 
@@ -37,6 +39,8 @@ beforeEach(() => {
   mockQueryRegion.mockReset();
   mockGetDefaultAssemblyName.mockReset();
   mockGetDefaultAssemblyName.mockResolvedValue('GRCh38');
+  mockGetRegionInfo.mockReset();
+  mockGetRegionInfo.mockResolvedValue(undefined);
   mockCounterAdd.mockReset();
 });
 
@@ -1173,5 +1177,166 @@ describe('ensemblQueryRegion assemblyName (issue #23)', () => {
     });
     await expect(ensemblQueryRegion.handler(input, ctx)).rejects.toThrow('aborted');
     expect(getEnrichment(ctx)).not.toHaveProperty('notice');
+  });
+});
+
+describe('ensemblQueryRegion strand 0 formatting (issue #76)', () => {
+  it('renders strand 1 (+), -1 (-), 0 without a sign, and omits absent strand while keeping numeric structuredContent', async () => {
+    const mixed: OverlapFeature[] = [
+      {
+        id: 'ENSR17_952ZP',
+        featureType: 'regulatory',
+        chromosome: '17',
+        start: 7650436,
+        end: 7650936,
+        strand: 0,
+        description: 'promoter',
+      },
+      {
+        id: 'ENSR17_53RPQ5',
+        featureType: 'regulatory',
+        chromosome: '17',
+        start: 7673418,
+        end: 7673439,
+        strand: 1,
+        description: 'CTCF_binding_site',
+      },
+      {
+        id: 'ENSG00000141510',
+        name: 'TP53',
+        featureType: 'gene',
+        chromosome: '17',
+        start: 7661779,
+        end: 7687538,
+        strand: -1,
+      },
+      {
+        id: 'ENSR17_NOSTRAND',
+        featureType: 'regulatory',
+        chromosome: '17',
+        start: 7690000,
+        end: 7690100,
+      },
+    ];
+    mockQueryRegion.mockResolvedValueOnce(mixed);
+    const result = await runToolContract(ensemblQueryRegion, {
+      species: 'homo_sapiens',
+      region: '17:7650000-7700000',
+      feature: ['regulatory', 'gene'],
+    });
+    expect(result.isError).toBeUndefined();
+    const structured = result.structuredContent as { features: OverlapFeature[] };
+    expect(structured.features.find((f) => f.id === 'ENSR17_952ZP')?.strand).toBe(0);
+    expect(structured.features.find((f) => f.id === 'ENSR17_53RPQ5')?.strand).toBe(1);
+    expect(structured.features.find((f) => f.id === 'ENSG00000141510')?.strand).toBe(-1);
+    expect(structured.features.find((f) => f.id === 'ENSR17_NOSTRAND')?.strand).toBeUndefined();
+
+    const text = contentText(result);
+    expect(text).toContain('**Location:** 17:7650436-7650936 strand:0\n');
+    expect(text).not.toContain('strand:0 (+)');
+    expect(text).not.toContain('strand:0 (-)');
+    expect(text).toContain('**Location:** 17:7673418-7673439 strand:1 (+)');
+    expect(text).toContain('**Location:** 17:7661779-7687538 strand:-1 (-)');
+    expect(text).toContain('**Location:** 17:7690000-7690100\n');
+  });
+
+  it('documents strand 1, -1, and 0 (unstranded) in the FeatureSchema strand description', () => {
+    const desc = ensemblQueryRegion.output.shape.features.element.shape.strand.description ?? '';
+    expect(desc).toContain('1');
+    expect(desc).toContain('-1');
+    expect(desc).toContain('0');
+    expect(desc.toLowerCase()).toContain('unstranded');
+  });
+});
+
+describe('ensemblQueryRegion biotype trimming (issue #75)', () => {
+  it('trims biotype across service calls and notices', async () => {
+    mockQueryRegion.mockResolvedValueOnce([]);
+    const emptyRes = await runToolContract(ensemblQueryRegion, {
+      species: 'homo_sapiens',
+      region: '13:32315086-32400268',
+      feature: ['gene', 'variation'],
+      biotype: ' lncRNA ',
+    });
+    expect(mockQueryRegion).toHaveBeenCalledWith(
+      'homo_sapiens',
+      '13:32315086-32400268',
+      ['gene', 'variation'],
+      'lncRNA',
+      expect.anything(),
+    );
+    const notice = (emptyRes.structuredContent as PageSc).notice ?? '';
+    expect(notice).toContain('The biotype filter "lncRNA" may exclude');
+    expect(notice).toContain('not filtered by "lncRNA"');
+    expect(notice).not.toContain('" lncRNA "');
+  });
+
+  it.each(['   ', '\t\n', ''])('treats blank biotype %j as omitted', async (blank) => {
+    mockQueryRegion.mockResolvedValueOnce([]);
+    const result = await runToolContract(ensemblQueryRegion, {
+      species: 'homo_sapiens',
+      region: '13:32315086-32400268',
+      feature: ['gene', 'variation'],
+      biotype: blank,
+    });
+    expect(mockQueryRegion).toHaveBeenCalledWith(
+      'homo_sapiens',
+      '13:32315086-32400268',
+      ['gene', 'variation'],
+      undefined,
+      expect.anything(),
+    );
+    const notice = (result.structuredContent as PageSc).notice ?? '';
+    expect(notice).toContain('intergenic');
+    expect(notice).not.toContain('biotype filter');
+    expect(notice).not.toContain('not filtered by');
+  });
+});
+
+describe('ensemblQueryRegion clipped intervals and zero-end guard (issue #77)', () => {
+  it.each(['MT:0-0', 'MT:00-00', 'MT:0..0', 'homo_sapiens:MT:0-0'])(
+    'rejects %s as invalid_region before calling the service',
+    async (region) => {
+      const result = await runToolContract(ensemblQueryRegion, {
+        species: 'homo_sapiens',
+        region,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32007, data: { reason: 'invalid_region' } },
+      });
+      expect(contentText(result)).toContain('end coordinate of 0');
+      expect(mockQueryRegion).not.toHaveBeenCalled();
+    },
+  );
+
+  it('discloses start-0 clipping even when getRegionInfo degrades to undefined', async () => {
+    mockQueryRegion.mockResolvedValueOnce([brca2Feature]);
+    mockGetRegionInfo.mockResolvedValueOnce(undefined);
+    const result = await runToolContract(ensemblQueryRegion, {
+      species: 'homo_sapiens',
+      region: 'MT:0-40',
+    });
+    expect(result.isError).toBeUndefined();
+    const notice = (result.structuredContent as PageSc).notice ?? '';
+    expect(notice).toBe(
+      'Ensembl clipped requested region MT:0-40 to MT:1-40 using 1-based coordinates.',
+    );
+    expect(contentText(result)).toContain(`> ${notice}`);
+  });
+
+  it('reuses regionInfo.assemblyName without calling getDefaultAssemblyName', async () => {
+    mockQueryRegion.mockResolvedValueOnce([]);
+    mockGetRegionInfo.mockResolvedValueOnce({ length: 16569, assemblyName: 'GRCh38' });
+    const result = await runToolContract(ensemblQueryRegion, {
+      species: 'homo_sapiens',
+      region: 'MT:16560-16600',
+    });
+    expect(result.structuredContent).toMatchObject({ assemblyName: 'GRCh38', totalCount: 0 });
+    expect(mockGetDefaultAssemblyName).not.toHaveBeenCalled();
+    const notice = (result.structuredContent as PageSc).notice ?? '';
+    expect(notice).toContain('Ensembl clipped requested region MT:16560-16600 to MT:16560-16569');
+    expect(notice).toContain('16,569 bp');
+    expect(notice).toContain('No gene features found');
   });
 });
