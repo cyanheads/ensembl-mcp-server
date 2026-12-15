@@ -34,12 +34,13 @@ const SpeciesItemSchema = z.object({
     .string()
     .optional()
     .describe('Ensembl division this species belongs to (e.g. EnsemblVertebrates, EnsemblPlants).'),
+  release: z.number().int().optional().describe('Ensembl data release number for this species.'),
 });
 
 export const ensemblListSpecies = tool('ensembl_list_species', {
   title: 'List Ensembl Species',
   description:
-    'List species supported by Ensembl with display name, common name, assembly, taxon ID, and division. Required discovery step — species names like homo_sapiens are opaque to non-biologists and are the input format every other Ensembl tool expects. Use nameContains to find a species by partial name match; filter by division to select one. With no division, lists the endpoint default division — the vertebrates (~356 species on the default GRCh38 endpoint). Species are sorted by internal name and returned max_results at a time (default 25); totalCount reports every match, and when more follow, nextOffset is the offset for the next page.',
+    'List species supported by Ensembl with display name, common name, assembly, taxon ID, division, and Ensembl release. Required discovery step — species names like homo_sapiens are opaque to non-biologists and are the input format every other Ensembl tool expects. Use nameContains to find a species by partial name match; filter by division to select one. With no division, lists the endpoint default division — the vertebrates (~356 species on the default GRCh38 endpoint). Species are sorted by internal name and returned max_results at a time (default 25); totalCount reports every match, and when more follow, nextOffset is the offset for the next page.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     division: z
@@ -191,6 +192,7 @@ export const ensemblListSpecies = tool('ensembl_list_species', {
       if (s.assembly) lines.push(`- Assembly: ${escapeMarkdownInline(s.assembly)}`);
       if (s.taxonId) lines.push(`- Taxon ID: ${escapeMarkdownInline(s.taxonId)}`);
       if (s.division) lines.push(`- Division: ${escapeMarkdownInline(s.division)}`);
+      if (s.release != null) lines.push(`- Release: ${s.release}`);
       lines.push('');
     }
     return [{ type: 'text', text: lines.join('\n') }];

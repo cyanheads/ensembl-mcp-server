@@ -371,3 +371,66 @@ describe('ensemblTranscriptResource classifies by error code, not message text (
     await expect(ensemblTranscriptResource.handler(params, ctx)).rejects.toBe(outage);
   });
 });
+
+describe('ensemblTranscriptResource resolved record versions (issue #87)', () => {
+  it('returns id ENST00000380152 and version 8 for ENST00000380152.7 and omits null version on AT2G18790.1', async () => {
+    const http = createFetchMock([
+      {
+        match: /^https:\/\/rest\.ensembl\.org\/lookup\/id\//,
+        respond: (request) => {
+          const key = decodeURIComponent(new URL(request.url).pathname.split('/').at(-1)!);
+          if (key === 'ENST00000380152') {
+            return Response.json({
+              id: 'ENST00000380152',
+              version: 8,
+              object_type: 'Transcript',
+              Parent: 'ENSG00000139618',
+              display_name: 'BRCA2-201',
+              is_canonical: 1,
+            });
+          }
+          if (key === 'AT2G18790.1') {
+            return Response.json({
+              id: 'AT2G18790.1',
+              version: null,
+              object_type: 'Transcript',
+              Parent: 'AT2G18790',
+              display_name: 'PHYB-202',
+              is_canonical: 1,
+            });
+          }
+          return Response.json({ error: `ID '${key}' not found` }, { status: 400 });
+        },
+      },
+    ]);
+    http.install();
+    upstream.real = true;
+    initEnsemblService({} as AppConfig, createInMemoryStorage());
+    try {
+      const ctx = createMockContext({ errors: ensemblTranscriptResource.errors });
+      const human = await ensemblTranscriptResource.handler(
+        ensemblTranscriptResource.params!.parse({ id: 'ENST00000380152.7' }),
+        ctx,
+      );
+      expect(human).toMatchObject({
+        id: 'ENST00000380152',
+        version: 8,
+        parentGeneId: 'ENSG00000139618',
+      });
+
+      const plant = await ensemblTranscriptResource.handler(
+        ensemblTranscriptResource.params!.parse({ id: 'AT2G18790.1' }),
+        ctx,
+      );
+      expect(plant).toMatchObject({ id: 'AT2G18790.1', parentGeneId: 'AT2G18790' });
+      expect(plant).not.toHaveProperty('version');
+    } finally {
+      upstream.real = false;
+      http.restore();
+    }
+  });
+
+  it('documents resolved version in the resource description', () => {
+    expect(ensemblTranscriptResource.description).toContain('version');
+  });
+});

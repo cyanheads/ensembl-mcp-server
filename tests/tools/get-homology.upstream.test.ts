@@ -547,4 +547,41 @@ describe('homology identity enrichment (issue #49)', () => {
     expect(textOf(result)).toContain('Caller stopped before enrichment');
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('rethrows AbortError directly when cancelled during ambiguous candidate name lookup (#75)', async () => {
+    let lookupSignal: AbortSignal | undefined;
+    fetchMock.mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path.startsWith('/homology/symbol/')) {
+        return Response.json({
+          data: [
+            { id: 'ENSG00000109436', homologies: [] },
+            { id: 'ENSG00000085563', homologies: [] },
+          ],
+        });
+      }
+      if (path.startsWith('/lookup/symbol/')) {
+        return Response.json({ error: 'No valid lookup found for symbol MDR1' }, { status: 400 });
+      }
+      if (path === '/lookup/id' && init?.method === 'POST') {
+        lookupSignal = init.signal!;
+        return untilAbort(lookupSignal);
+      }
+      throw new Error(`Unscripted route ${path}`);
+    });
+    const controller = new AbortController();
+    const ctx = createMockContext({ errors: ensemblGetHomology.errors, signal: controller.signal });
+    const input = ensemblGetHomology.input.parse({
+      symbol: 'MDR1',
+      target_species: 'mus_musculus',
+    });
+    const pending = ensemblGetHomology.handler(input, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(lookupSignal).toBeDefined();
+    expect(lookupSignal?.aborted).toBe(false);
+    const reason = new DOMException('Caller stopped ambiguous lookup', 'AbortError');
+    controller.abort(reason);
+    expect(lookupSignal?.aborted).toBe(true);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  });
 });

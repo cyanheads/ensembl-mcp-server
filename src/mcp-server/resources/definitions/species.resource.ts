@@ -50,12 +50,7 @@ async function loadSpeciesCatalog(division: string | undefined, ctx: Context) {
 export const ensemblSpeciesResource = resource('ensembl://species', {
   name: 'Ensembl Species',
   description:
-    'Ensembl species catalog for the endpoint default division — internal name, display name, assembly, ' +
-    'taxon ID, and division. On the default GRCh38 endpoint this is the vertebrate division (~356 species). ' +
-    'Returns the first 50 species by internal name with totalCount, shown, and truncated; when truncated, ' +
-    'a notice points to the ensembl_list_species tool (offset, max_results) for the rest. ' +
-    'For a specific division read ensembl://species/{division} (e.g. ensembl://species/EnsemblPlants); ' +
-    'the tool also filters by name.',
+    'Ensembl species catalog for the endpoint default division — internal name, display name, assembly, taxon ID, division, and Ensembl release. On the default GRCh38 endpoint this is the vertebrate division (~356 species). Returns the first 50 species by internal name with totalCount, shown, and truncated; when truncated, a notice points to the ensembl_list_species tool (offset, max_results) for the rest. For a specific division read ensembl://species/{division} (e.g. ensembl://species/EnsemblPlants); the tool also filters by name.',
   mimeType: 'application/json',
   params: z.object({}),
 
@@ -79,11 +74,7 @@ export const ensemblSpeciesResource = resource('ensembl://species', {
 export const ensemblSpeciesByDivisionResource = resource('ensembl://species/{division}', {
   name: 'Ensembl Species by Division',
   description:
-    'Ensembl-supported species within a single division (EnsemblVertebrates, EnsemblPlants, EnsemblFungi, ' +
-    'EnsemblMetazoa, or EnsemblProtists) — internal name, display name, assembly, taxon ID, and division. ' +
-    'Returns the first 50 species by internal name with totalCount, shown, and truncated; when truncated, ' +
-    'a notice points to the ensembl_list_species tool (division, offset, max_results) for the rest. ' +
-    'Read ensembl://species for the endpoint default division (vertebrates); the tool also filters by name.',
+    'Ensembl-supported species within a single division (EnsemblVertebrates, EnsemblPlants, EnsemblFungi, EnsemblMetazoa, or EnsemblProtists) — internal name, display name, assembly, taxon ID, division, and Ensembl release. Returns the first 50 species by internal name with totalCount, shown, and truncated; when truncated, a notice points to the ensembl_list_species tool (division, offset, max_results) for the rest. Read ensembl://species for the endpoint default division (vertebrates); the tool also filters by name.',
   mimeType: 'application/json',
   params: z.object({
     division: z

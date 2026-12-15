@@ -378,3 +378,81 @@ describe('ensemblLookupGene single id classifies not_found by McpError code (iss
     await expect(ensemblLookupGene.handler(input, ctx)).rejects.toBe(outage);
   });
 });
+
+describe('ensemblLookupGene version rendering and strand labels (#87, #76)', () => {
+  it('renders version on single gene, expanded transcripts, batch rows, and ambiguous candidates', () => {
+    const versionedGene: GeneRecord = {
+      ...brca2WithTranscripts,
+      version: 19,
+      transcripts: [
+        { ...brca2WithTranscripts.transcripts![0]!, version: 8 },
+        { ...brca2WithTranscripts.transcripts![1]! },
+      ],
+    };
+    const singleText = (
+      ensemblLookupGene.format!({ gene: versionedGene })[0] as { type: 'text'; text: string }
+    ).text;
+    expect(singleText).toContain('**ID:** ENSG00000139618\n**Version:** 19');
+    expect(singleText).toContain('ENST00000380152 (BRCA2-201) ★ canonical | version 8');
+    expect(singleText).not.toContain('ENST00000544455 (BRCA2-202) | version');
+
+    const sparseText = (
+      ensemblLookupGene.format!({ gene: { id: 'AT2G18790.1' } })[0] as {
+        type: 'text';
+        text: string;
+      }
+    ).text;
+    expect(sparseText).not.toContain('**Version:**');
+
+    const ambiguousText = (
+      ensemblLookupGene.format!({
+        ambiguous: {
+          query: 'MDR1',
+          guidance: 'Pick one.',
+          candidates: [
+            { ...abcb1Gene, version: 17 },
+            { ...tbc1d9Gene, version: 10 },
+          ],
+        },
+      })[0] as { type: 'text'; text: string }
+    ).text;
+    expect(ambiguousText).toContain('**ID:** ENSG00000085563\n**Version:** 17');
+    expect(ambiguousText).toContain('**ID:** ENSG00000109436\n**Version:** 10');
+
+    const batchText = (
+      ensemblLookupGene.format!({
+        batch: {
+          omitted: [],
+          succeeded: [{ query: 'ENSG00000139618.19', ...versionedGene }],
+          failed: [
+            {
+              query: 'MDR1',
+              reason: 'ambiguous',
+              error: 'Symbol MDR1 maps to 2 genes in homo_sapiens.',
+              recovery: 'Retry with id.',
+              candidates: [{ ...abcb1Gene, version: 17 }],
+            },
+          ],
+        },
+      })[0] as { type: 'text'; text: string }
+    ).text;
+    expect(batchText).toContain('**ID:** ENSG00000139618\n**Version:** 19');
+    expect(batchText).toContain('**ID:** ENSG00000085563\n**Version:** 17');
+  });
+
+  it('formats strand 1 as forward, -1 as reverse, 0 without an orientation label, and omits absent strand (#76)', () => {
+    const render = (strand?: number) =>
+      (
+        ensemblLookupGene.format!({
+          gene: { id: 'ENSG00000139618', ...(strand !== undefined && { strand }) },
+        })[0] as { type: 'text'; text: string }
+      ).text;
+    expect(render(1)).toContain('**Strand:** 1 (forward)');
+    expect(render(-1)).toContain('**Strand:** -1 (reverse)');
+    const unstranded = render(0);
+    expect(unstranded.split('\n')).toContain('**Strand:** 0');
+    expect(unstranded).not.toContain('(forward)');
+    expect(unstranded).not.toContain('(reverse)');
+    expect(render(undefined)).not.toContain('**Strand:**');
+  });
+});

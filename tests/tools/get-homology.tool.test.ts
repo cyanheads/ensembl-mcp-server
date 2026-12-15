@@ -534,7 +534,7 @@ describe('ensemblGetHomology blank species (issue #22)', () => {
     },
   );
 
-  it('still accepts a blank optional target_species', async () => {
+  it('still accepts a blank optional target_species and omits it', async () => {
     mockGetHomologyBySymbol.mockClear();
     mockGetHomologyBySymbol.mockResolvedValueOnce({
       homologs: [mouseOrtholog],
@@ -545,7 +545,56 @@ describe('ensemblGetHomology blank species (issue #22)', () => {
       target_species: '',
     });
     expect(result.isError).toBeUndefined();
-    expect(mockGetHomologyBySymbol).toHaveBeenCalledTimes(1);
+    expect(mockGetHomologyBySymbol).toHaveBeenCalledWith(
+      'BRCA2',
+      'homo_sapiens',
+      'orthologues',
+      undefined,
+      expect.anything(),
+    );
+  });
+
+  it('trims target_species and treats whitespace-only target_species as omitted (#75)', async () => {
+    mockGetHomologyBySymbol.mockClear();
+    mockGetHomologyBySymbol.mockResolvedValueOnce({
+      homologs: [],
+      resolvedQueryId: BRCA2_ID,
+    });
+    const trimmed = await runToolContract(ensemblGetHomology, {
+      symbol: 'BRCA2',
+      target_species: ' mus_musculus ',
+    });
+    expect(trimmed.isError).toBeUndefined();
+    expect(mockGetHomologyBySymbol).toHaveBeenLastCalledWith(
+      'BRCA2',
+      'homo_sapiens',
+      'orthologues',
+      'mus_musculus',
+      expect.anything(),
+    );
+    expect((trimmed.structuredContent as { notice?: string }).notice).toBe(
+      `No orthologues found for "${BRCA2_ID}" in homo_sapiens targeting mus_musculus. Try type=all or remove the target_species filter.`,
+    );
+
+    mockGetHomologyBySymbol.mockResolvedValueOnce({
+      homologs: [],
+      resolvedQueryId: BRCA2_ID,
+    });
+    const blank = await runToolContract(ensemblGetHomology, {
+      symbol: 'BRCA2',
+      target_species: '   ',
+    });
+    expect(blank.isError).toBeUndefined();
+    expect(mockGetHomologyBySymbol).toHaveBeenLastCalledWith(
+      'BRCA2',
+      'homo_sapiens',
+      'orthologues',
+      undefined,
+      expect.anything(),
+    );
+    expect((blank.structuredContent as { notice?: string }).notice).toBe(
+      `No orthologues found for "${BRCA2_ID}" in homo_sapiens. Try type=all.`,
+    );
   });
 });
 
@@ -1071,5 +1120,390 @@ describe('ensemblGetHomology through EnsemblService (issues #34, #37)', () => {
     // 64x the input: linear stays near 64x, quadratic would be ~4096x.
     expect(large / Math.max(small, 1)).toBeLessThan(256);
     expect(large).toBeLessThan(250_000);
+  });
+
+  describe('multi-gene symbol disambiguation and trimmed target_species (#75)', () => {
+    const LOOKUP_SYMBOL = /^https:\/\/rest\.ensembl\.org\/lookup\/symbol\//;
+    const LOOKUP_ID = 'https://rest.ensembl.org/lookup/id';
+
+    // Captured from live rest.ensembl.org /homology/symbol/homo_sapiens/PKD2
+    const prkd2Entry = {
+      id: 'ENSG00000105287',
+      homologies: [
+        {
+          type: 'ortholog_one2one',
+          taxonomy_level: 'Euarchontoglires',
+          target: {
+            id: 'ENSMUSG00000041187',
+            species: 'mus_musculus',
+            protein_id: 'ENSMUSP00000131192',
+            perc_id: 95.5429,
+            perc_pos: 97.4857,
+          },
+        },
+      ],
+    };
+    const pkd2Entry = {
+      id: 'ENSG00000118762',
+      homologies: [
+        {
+          type: 'ortholog_one2one',
+          taxonomy_level: 'Euarchontoglires',
+          target: {
+            id: 'ENSMUSG00000034462',
+            species: 'mus_musculus',
+            protein_id: 'ENSMUSP00000084041',
+            perc_id: 90.3727,
+            perc_pos: 93.9959,
+          },
+        },
+      ],
+    };
+    // Captured from live rest.ensembl.org /homology/symbol/homo_sapiens/MDR1 (mouse + yeast)
+    const tbc1d9Mouse = {
+      id: 'ENSG00000109436',
+      homologies: [
+        {
+          type: 'ortholog_one2one',
+          taxonomy_level: 'Eutheria',
+          target: {
+            id: 'ENSMUSG00000031709',
+            species: 'mus_musculus',
+            protein_id: 'ENSMUSP00000091093',
+            perc_id: 96.0443,
+            perc_pos: 97.3101,
+          },
+        },
+      ],
+    };
+    const abcb1Mouse = {
+      id: 'ENSG00000085563',
+      homologies: [
+        {
+          type: 'ortholog_one2many',
+          taxonomy_level: 'Euarchontoglires',
+          target: {
+            id: 'ENSMUSG00000040584',
+            species: 'mus_musculus',
+            protein_id: 'ENSMUSP00000041204',
+            perc_id: 87.5392,
+            perc_pos: 93.5737,
+          },
+        },
+        {
+          type: 'ortholog_one2many',
+          taxonomy_level: 'Euarchontoglires',
+          target: {
+            id: 'ENSMUSG00000028970',
+            species: 'mus_musculus',
+            protein_id: 'ENSMUSP00000009058',
+            perc_id: 80.7994,
+            perc_pos: 90.674,
+          },
+        },
+      ],
+    };
+    const abcb1Yeast = {
+      id: 'ENSG00000085563',
+      homologies: [
+        {
+          type: 'ortholog_many2many',
+          taxonomy_level: 'Opisthokonta',
+          target: {
+            id: 'YPL270W',
+            species: 'saccharomyces_cerevisiae',
+            protein_id: 'YPL270W',
+            perc_id: 25.2264,
+            perc_pos: 44.3726,
+          },
+        },
+      ],
+    };
+    const tbc1d9Empty = { id: 'ENSG00000109436', homologies: [] };
+
+    it.each([
+      ['PRKD2 first', [prkd2Entry, pkd2Entry]],
+      ['PKD2 first', [pkd2Entry, prkd2Entry]],
+    ])(
+      'resolves PKD2 to ENSG00000118762 in %s order (2 upstream calls before target enrichment)',
+      async (_label, data) => {
+        http.reset();
+        http.route(
+          { match: HOMOLOGY, respond: () => Response.json({ data }) },
+          {
+            match: LOOKUP_SYMBOL,
+            respond: () =>
+              Response.json({
+                id: 'ENSG00000118762',
+                display_name: 'PKD2',
+                object_type: 'Gene',
+                version: 10,
+              }),
+          },
+          {
+            match: LOOKUP_ID,
+            respond: () =>
+              Response.json({
+                ENSMUSG00000034462: { id: 'ENSMUSG00000034462', display_name: 'Pkd2' },
+              }),
+          },
+        );
+        const result = await runToolContract(ensemblGetHomology, {
+          symbol: 'PKD2',
+          target_species: 'mus_musculus',
+        });
+        expect(result.isError).toBeUndefined();
+        expect(result.structuredContent).toMatchObject({
+          queryId: 'ENSG00000118762',
+          totalCount: 1,
+          homologs: [
+            {
+              targetId: 'ENSMUSG00000034462',
+              targetSymbol: 'Pkd2',
+              targetProteinId: 'ENSMUSP00000084041',
+              targetSpecies: 'mus_musculus',
+              percId: 90.3727,
+              percPos: 93.9959,
+            },
+          ],
+        });
+        const text = contentText(result);
+        expect(text).toContain('## Homologs of ENSG00000118762 (homo_sapiens)');
+        expect(text).toContain('### ENSMUSG00000034462');
+        expect(text).toContain('**Gene symbol:** Pkd2');
+        // 1 homology + 1 /lookup/symbol + 1 target-symbol enrichment
+        expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
+          '/homology/symbol/homo_sapiens/PKD2',
+          '/lookup/symbol/homo_sapiens/PKD2',
+          '/lookup/id',
+        ]);
+      },
+    );
+
+    it.each([
+      ['TBC1D9 first (mouse)', [tbc1d9Mouse, abcb1Mouse], 'mus_musculus'],
+      ['ABCB1 first (mouse)', [abcb1Mouse, tbc1d9Mouse], 'mus_musculus'],
+      [
+        'ABCB1 first with empty TBC1D9 (yeast)',
+        [abcb1Yeast, tbc1d9Empty],
+        'saccharomyces_cerevisiae',
+      ],
+    ])(
+      'fails ambiguous_symbol (-32007) for MDR1 in %s order with sorted candidates and declared recovery',
+      async (_label, data, target) => {
+        http.reset();
+        http.route(
+          { match: HOMOLOGY, respond: () => Response.json({ data }) },
+          {
+            match: LOOKUP_SYMBOL,
+            respond: () =>
+              Response.json({ error: 'No valid lookup found for symbol MDR1' }, { status: 400 }),
+          },
+          {
+            match: LOOKUP_ID,
+            respond: () =>
+              Response.json({
+                ENSG00000085563: { id: 'ENSG00000085563', display_name: 'ABCB1' },
+                ENSG00000109436: { id: 'ENSG00000109436', display_name: 'TBC1D9' },
+              }),
+          },
+        );
+        const result = await runToolContract(ensemblGetHomology, {
+          symbol: 'MDR1',
+          target_species: target,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32007,
+            data: {
+              reason: 'ambiguous_symbol',
+              candidates: [
+                { id: 'ENSG00000085563', displayName: 'ABCB1' },
+                { id: 'ENSG00000109436', displayName: 'TBC1D9' },
+              ],
+              recovery: { hint: recovery('ambiguous_symbol') },
+            },
+          },
+        });
+        const text = contentText(result);
+        expect(text).toContain('ABCB1 (ENSG00000085563), TBC1D9 (ENSG00000109436)');
+        expect(text).toContain(`Recovery: ${recovery('ambiguous_symbol')}`);
+        expect(text).toContain('(reason ambiguous_symbol');
+        expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
+          '/homology/symbol/homo_sapiens/MDR1',
+          '/lookup/symbol/homo_sapiens/MDR1',
+          '/lookup/id',
+        ]);
+      },
+    );
+
+    it('degrades candidate names to bare sorted IDs when POST /lookup/id fails', async () => {
+      http.reset();
+      http.route(
+        { match: HOMOLOGY, respond: () => Response.json({ data: [tbc1d9Mouse, abcb1Mouse] }) },
+        {
+          match: LOOKUP_SYMBOL,
+          respond: () =>
+            Response.json({ error: 'No valid lookup found for symbol MDR1' }, { status: 400 }),
+        },
+        {
+          match: LOOKUP_ID,
+          respond: () => Response.json({ error: 'Service Unavailable' }, { status: 503 }),
+        },
+      );
+      const result = await runToolContract(ensemblGetHomology, {
+        symbol: 'MDR1',
+        target_species: 'mus_musculus',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32007,
+          data: {
+            reason: 'ambiguous_symbol',
+            candidates: [{ id: 'ENSG00000085563' }, { id: 'ENSG00000109436' }],
+            recovery: { hint: recovery('ambiguous_symbol') },
+          },
+        },
+      });
+      expect(contentText(result)).toContain('ENSG00000085563, ENSG00000109436');
+      expect(http.calls).toHaveLength(3);
+    });
+
+    it.each([
+      ['HER2', 'ENSG00000141736', 'ENSMUSG00000062312', 'ENSMUSP00000053897'],
+      ['GPR172A', 'ENSG00000185803', 'ENSMUSG00000022560', 'ENSMUSP00000023220'],
+    ])(
+      'makes no disambiguation request for single-gene symbol %s',
+      async (symbol, sourceId, targetId, proteinId) => {
+        http.reset();
+        http.route(
+          {
+            match: HOMOLOGY,
+            respond: () =>
+              Response.json({
+                data: [
+                  {
+                    id: sourceId,
+                    homologies: [
+                      {
+                        type: 'ortholog_one2one',
+                        taxonomy_level: 'Euarchontoglires',
+                        target: { id: targetId, species: 'mus_musculus', protein_id: proteinId },
+                      },
+                    ],
+                  },
+                ],
+              }),
+          },
+          { match: LOOKUP_ID, respond: () => Response.json({}) },
+        );
+        const result = await runToolContract(ensemblGetHomology, {
+          symbol,
+          target_species: 'mus_musculus',
+        });
+        expect(result.isError).toBeUndefined();
+        expect(result.structuredContent).toMatchObject({
+          queryId: sourceId,
+          totalCount: 1,
+          homologs: [{ targetId, targetProteinId: proteinId }],
+        });
+        expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
+          `/homology/symbol/homo_sapiens/${symbol}`,
+          '/lookup/id',
+        ]);
+      },
+    );
+
+    it('propagates a non-miss /lookup/symbol outage instead of reporting ambiguous_symbol', async () => {
+      vi.useFakeTimers();
+      try {
+        http.reset();
+        http.route(
+          { match: HOMOLOGY, respond: () => Response.json({ data: [prkd2Entry, pkd2Entry] }) },
+          {
+            match: LOOKUP_SYMBOL,
+            respond: () => Response.json({ error: 'Service Unavailable' }, { status: 503 }),
+          },
+        );
+        const pending = runToolContract(ensemblGetHomology, {
+          symbol: 'PKD2',
+          target_species: 'mus_musculus',
+        });
+        await vi.runAllTimersAsync();
+        const result = await pending;
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: -32000 },
+        });
+        expect(
+          (result.structuredContent as { error?: { data?: { reason?: string } } }).error?.data
+            ?.reason,
+        ).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('never lets a symbol containing "not found" hijack ambiguous_symbol into not_found', async () => {
+      http.reset();
+      http.route(
+        { match: HOMOLOGY, respond: () => Response.json({ data: [tbc1d9Mouse, abcb1Mouse] }) },
+        {
+          match: LOOKUP_SYMBOL,
+          respond: () =>
+            Response.json({ error: 'No valid lookup found for symbol not found' }, { status: 400 }),
+        },
+        {
+          match: LOOKUP_ID,
+          respond: () =>
+            Response.json({
+              ENSG00000085563: { id: 'ENSG00000085563', display_name: 'ABCB1' },
+              ENSG00000109436: { id: 'ENSG00000109436', display_name: 'TBC1D9' },
+            }),
+        },
+      );
+      const result = await runToolContract(ensemblGetHomology, {
+        symbol: 'not found',
+        target_species: 'mus_musculus',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32007,
+          data: {
+            reason: 'ambiguous_symbol',
+            recovery: { hint: recovery('ambiguous_symbol') },
+          },
+        },
+      });
+    });
+
+    it('trims target_species in upstream requests and omits whitespace-only target_species', async () => {
+      http.reset();
+      http.route(
+        { match: HOMOLOGY, respond: () => Response.json({ data: [pkd2Entry] }) },
+        { match: LOOKUP_ID, respond: () => Response.json({}) },
+      );
+      await runToolContract(ensemblGetHomology, {
+        id: 'ENSG00000118762',
+        target_species: ' mus_musculus ',
+      });
+      await runToolContract(ensemblGetHomology, {
+        id: 'ENSG00000118762',
+        target_species: '   ',
+      });
+      expect(homologyUrls()).toEqual([
+        'https://rest.ensembl.org/homology/id/homo_sapiens/ENSG00000118762?type=orthologues&sequence=none&target_species=mus_musculus',
+        'https://rest.ensembl.org/homology/id/homo_sapiens/ENSG00000118762?type=orthologues&sequence=none',
+      ]);
+    });
+
+    it('documents ambiguous_symbol and retry by id on the symbol input', () => {
+      const desc = ensemblGetHomology.input.shape.symbol.description ?? '';
+      expect(desc).toContain('ambiguous_symbol');
+      expect(desc).toContain('id');
+    });
   });
 });

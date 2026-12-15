@@ -25,7 +25,7 @@ function readInstead(id: string, { objectType, parentId }: OtherObject): string 
 export const ensemblGeneResource = resource('ensembl://gene/{id}', {
   name: 'Ensembl Gene',
   description:
-    'Gene record by Ensembl stable gene ID (ENSG00000139618, or the form the species uses, such as AT1G01010, FBgn0000042, or LRG_1). Returns location, biotype, description, canonicalTranscript, and a transcript list with MANE Select accessions when available. An ID Ensembl holds as a transcript, translation, or exon is refused, naming the type found and where to read it. Stable, injectable context for multi-step workflows. Use ensembl_lookup_gene to resolve a gene symbol to the stable ID first.',
+    'Gene record by Ensembl stable gene ID (ENSG00000139618, or the form the species uses, such as AT1G01010, FBgn0000042, or LRG_1). Returns resolved version (when supplied), location, biotype, description, canonicalTranscript, and a transcript list with resolved versions and MANE Select accessions when available. An ID Ensembl holds as a transcript, translation, or exon is refused, naming the type found and where to read it. Stable, injectable context for multi-step workflows. Use ensembl_lookup_gene to resolve a gene symbol to the stable ID first.',
   mimeType: 'application/json',
   params: z.object({
     id: z

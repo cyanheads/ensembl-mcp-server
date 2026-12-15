@@ -1561,3 +1561,206 @@ describe('ensembl_lookup_gene object type (issue #67)', () => {
     });
   });
 });
+
+describe('ensembl_lookup_gene resolved record versions (issue #87)', () => {
+  it('returns id ENST00000380152 and version 8 for ENST00000380152.7 on both surfaces', async () => {
+    // Captured from live rest.ensembl.org /lookup/id/ENST00000380152 (Ensembl 116)
+    http.reset();
+    http.route({
+      match: LOOKUP_ID,
+      respond: (req) => {
+        const key = new URL(req.url).pathname.split('/').at(-1)!;
+        if (key !== 'ENST00000380152') {
+          return Response.json({ error: `ID '${key}' not found` }, { status: 400 });
+        }
+        return Response.json({
+          id: 'ENST00000380152',
+          version: 8,
+          object_type: 'Transcript',
+          Parent: 'ENSG00000139618',
+          display_name: 'BRCA2-201',
+          biotype: 'protein_coding',
+          is_canonical: 1,
+          species: 'homo_sapiens',
+          seq_region_name: '13',
+          start: 32315508,
+          end: 32400268,
+          strand: 1,
+          assembly_name: 'GRCh38',
+        });
+      },
+    });
+    const result = await runToolContract(ensemblLookupGene, { id: 'ENST00000380152.7' });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      gene: {
+        id: 'ENST00000380152',
+        version: 8,
+        parentGeneId: 'ENSG00000139618',
+      },
+    });
+    const text = contentText(result);
+    expect(text).toContain('**ID:** ENST00000380152');
+    expect(text).toContain('**Version:** 8');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('exposes numeric version on gene and expanded transcripts[] and omits null versions in batch', async () => {
+    // Shapes captured from live /lookup/symbol/homo_sapiens/TP53?expand=1&mane=1 and POST /lookup/id
+    http.reset();
+    http.route(
+      {
+        match: LOOKUP_SYMBOL,
+        respond: () =>
+          Response.json({
+            id: 'ENSG00000141510',
+            version: 21,
+            object_type: 'Gene',
+            display_name: 'TP53',
+            canonical_transcript: 'ENST00000269305.9',
+            species: 'homo_sapiens',
+            seq_region_name: '17',
+            start: 7661779,
+            end: 7687546,
+            strand: -1,
+            assembly_name: 'GRCh38',
+            Transcript: [
+              {
+                id: 'ENST00000269305',
+                version: 9,
+                display_name: 'TP53-201',
+                biotype: 'protein_coding',
+                is_canonical: 1,
+                start: 7668421,
+                end: 7687490,
+                strand: -1,
+                length: 2512,
+                MANE: [{ type: 'MANE_Select', refseq_match: 'NM_000546.6' }],
+              },
+              {
+                id: 'ENST00000413465',
+                version: 6,
+                display_name: 'TP53-202',
+                biotype: 'protein_coding',
+                is_canonical: 0,
+              },
+            ],
+          }),
+      },
+      {
+        match: LOOKUP_ID,
+        respond: () =>
+          Response.json({
+            ENST00000380152: {
+              id: 'ENST00000380152',
+              version: 8,
+              object_type: 'Transcript',
+              Parent: 'ENSG00000139618',
+              display_name: 'BRCA2-201',
+            },
+            'AT2G18790.1': {
+              id: 'AT2G18790.1',
+              version: null,
+              object_type: 'Transcript',
+              Parent: 'AT2G18790',
+              display_name: 'PHYB-202',
+              species: 'arabidopsis_thaliana',
+            },
+          }),
+      },
+    );
+
+    const tp53 = await runToolContract(ensemblLookupGene, {
+      symbol: 'TP53',
+      expand_transcripts: true,
+    });
+    expect(tp53.isError).toBeUndefined();
+    expect(tp53.structuredContent).toMatchObject({
+      gene: {
+        id: 'ENSG00000141510',
+        version: 21,
+        transcripts: [
+          { id: 'ENST00000269305', version: 9, isCanonical: true },
+          { id: 'ENST00000413465', version: 6, isCanonical: false },
+        ],
+      },
+    });
+    const tp53Text = contentText(tp53);
+    expect(tp53Text).toContain('**Version:** 21');
+    expect(tp53Text).toContain('ENST00000269305 (TP53-201) ★ canonical | version 9');
+    expect(tp53Text).toContain('ENST00000413465 (TP53-202) | version 6');
+
+    const batch = await runToolContract(ensemblLookupGene, {
+      ids: ['ENST00000380152.7', 'AT2G18790.1'],
+    });
+    expect(batch.isError).toBeUndefined();
+    const succeeded = (
+      batch.structuredContent as { batch: { succeeded: Record<string, unknown>[] } }
+    ).batch.succeeded;
+    expect(succeeded[0]).toMatchObject({
+      query: 'ENST00000380152.7',
+      id: 'ENST00000380152',
+      version: 8,
+    });
+    expect(succeeded[1]).toMatchObject({ query: 'AT2G18790.1', id: 'AT2G18790.1' });
+    expect(succeeded[1]).not.toHaveProperty('version');
+    const batchText = contentText(batch);
+    expect(batchText).toContain('**ID:** ENST00000380152\n**Version:** 8');
+    expect(batchText).not.toContain('**ID:** AT2G18790.1\n**Version:**');
+  });
+
+  it('exposes numeric version on ambiguous symbol candidates', async () => {
+    http.reset();
+    http.route(
+      {
+        match: LOOKUP_SYMBOL,
+        respond: () =>
+          Response.json({ error: 'No valid lookup found for symbol MDR1' }, { status: 400 }),
+      },
+      {
+        match: XREF,
+        respond: () =>
+          Response.json([
+            { id: 'ENSG00000085563', type: 'gene' },
+            { id: 'ENSG00000109436', type: 'gene' },
+          ]),
+      },
+      {
+        match: LOOKUP_ID,
+        respond: () =>
+          Response.json({
+            ENSG00000085563: {
+              id: 'ENSG00000085563',
+              version: 17,
+              object_type: 'Gene',
+              display_name: 'ABCB1',
+              seq_region_name: '7',
+            },
+            ENSG00000109436: {
+              id: 'ENSG00000109436',
+              version: 10,
+              object_type: 'Gene',
+              display_name: 'TBC1D9',
+              seq_region_name: '4',
+            },
+          }),
+      },
+      { match: () => true, respond: ensembl },
+    );
+
+    const result = await runToolContract(ensemblLookupGene, { symbol: 'MDR1' });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      ambiguous: {
+        query: 'MDR1',
+        candidates: [
+          { id: 'ENSG00000085563', version: 17 },
+          { id: 'ENSG00000109436', version: 10 },
+        ],
+      },
+    });
+    const text = contentText(result);
+    expect(text).toContain('**ID:** ENSG00000085563\n**Version:** 17');
+    expect(text).toContain('**ID:** ENSG00000109436\n**Version:** 10');
+  });
+});

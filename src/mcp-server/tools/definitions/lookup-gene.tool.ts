@@ -24,6 +24,11 @@ const TranscriptSummarySchema = z.object({
     .optional()
     .describe('MANE Select RefSeq transcript accession, when supplied by Ensembl.'),
   id: z.string().describe('Ensembl transcript stable ID (ENST…).'),
+  version: z
+    .number()
+    .int()
+    .optional()
+    .describe('Resolved Ensembl transcript version number, when supplied by Ensembl.'),
   displayName: z.string().optional().describe('Transcript display name.'),
   biotype: z
     .string()
@@ -50,6 +55,11 @@ const GeneRecordSchema = z.object({
   id: z
     .string()
     .describe('Ensembl gene stable ID (ENSG…). Use this as input to other Ensembl tools.'),
+  version: z
+    .number()
+    .int()
+    .optional()
+    .describe('Resolved Ensembl record version number, when supplied by Ensembl.'),
   species: z
     .string()
     .optional()
@@ -162,17 +172,7 @@ function ambiguityGuidance(symbol: string, species: string, candidates: GeneReco
 export const ensemblLookupGene = tool('ensembl_lookup_gene', {
   title: 'Lookup Gene',
   description:
-    'Resolve a gene by symbol + species (or by stable ID) to its Ensembl ID, genomic location ' +
-    '(chr:start-end:strand), biotype, description, and transcript list. Entry point for most workflows — ' +
-    'the stable ID and coordinates returned here are inputs to other tools. Accepts both symbol lookup ' +
-    '(BRCA2 + homo_sapiens) and direct ID lookup (ENSG00000139618). A symbol that is not a current gene ' +
-    'name is matched against synonyms and former symbols (HER2 → ERBB2), reported as matchedAlias; when ' +
-    'it maps to several genes the result is ambiguous, listing the candidates to retry by id. Supports ' +
-    'batch submission of up to 1,000 IDs or symbols: the first 20 distinct queries are resolved, ' +
-    'and batch.omitted names the unattempted remainder to resubmit. Provide exactly ' +
-    'one of symbol, id, ids, or symbols. For symbol lookups species defaults to homo_sapiens (override ' +
-    'for other organisms); for ID lookups species is not needed. Use ensembl_list_species with ' +
-    'nameContains (a genus or common name) to find valid species names.',
+    'Resolve a gene by symbol + species (or by stable ID) to its Ensembl ID, resolved version, genomic location (chr:start-end:strand), biotype, description, and transcript list. Entry point for most workflows — the stable ID and coordinates returned here are inputs to other tools. Accepts both symbol lookup (BRCA2 + homo_sapiens) and direct ID lookup (ENSG00000139618). A symbol that is not a current gene name is matched against synonyms and former symbols (HER2 → ERBB2), reported as matchedAlias; when it maps to several genes the result is ambiguous, listing the candidates to retry by id. Supports batch submission of up to 1,000 IDs or symbols: the first 20 distinct queries are resolved, and batch.omitted names the unattempted remainder to resubmit. Provide exactly one of symbol, id, ids, or symbols. For symbol lookups species defaults to homo_sapiens (override for other organisms); for ID lookups species is not needed. Use ensembl_list_species with nameContains (a genus or common name) to find valid species names.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     symbol: z
@@ -188,7 +188,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
       .string()
       .optional()
       .describe(
-        'Ensembl stable gene or transcript ID (e.g. ENSG00000139618, ENST00000335295). A version suffix on an ENS… or LRG ID (ENSG00000139618.19) is dropped before the lookup, which returns the current version. IDs for other Ensembl object types (e.g. Translation/ENSP… or Exon/ENSE…) are rejected as wrong_object_type. Species is not required for ID lookup.',
+        'Ensembl stable gene or transcript ID (e.g. ENSG00000139618, ENST00000335295). A version suffix on an ENS… or LRG ID (ENSG00000139618.19) is dropped before the lookup, which returns the current version and exposes its numeric version when Ensembl supplies one. IDs for other Ensembl object types (e.g. Translation/ENSP… or Exon/ENSE…) are rejected as wrong_object_type. Species is not required for ID lookup.',
       ),
     species: z
       .string()
@@ -238,9 +238,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
       .boolean()
       .default(false)
       .describe(
-        'When true, include the full transcript list in the response. ' +
-          'Each transcript has its ID, biotype, canonical flag, and coordinates. ' +
-          'Default is false to keep responses compact.',
+        'When true, include the full transcript list in the response. Each transcript has its ID, version (when supplied), biotype, canonical flag, and coordinates. Default is false to keep responses compact.',
       ),
   }),
   output: z.object({
@@ -526,6 +524,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
     const renderGene = (g: GeneItem, level: 2 | 3 | 4 = 2) => {
       lines.push(renderHeading(level, g.displayName ?? g.id));
       lines.push(`**ID:** ${escapeMarkdownInline(g.id)}`);
+      if (g.version != null) lines.push(`**Version:** ${g.version}`);
       if (g.canonicalTranscript)
         lines.push(`**Canonical transcript:** ${escapeMarkdownInline(g.canonicalTranscript)}`);
       if (g.parentGeneId) lines.push(`**Parent gene:** ${escapeMarkdownInline(g.parentGeneId)}`);
@@ -537,20 +536,23 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
       if (g.chromosome) lines.push(`**Chromosome:** ${escapeMarkdownInline(g.chromosome)}`);
       if (g.start != null) lines.push(`**Start:** ${g.start}`);
       if (g.end != null) lines.push(`**End:** ${g.end}`);
-      if (g.strand != null)
-        lines.push(`**Strand:** ${g.strand} (${g.strand === -1 ? 'reverse' : 'forward'})`);
+      if (g.strand != null) {
+        const strandLabel = g.strand === 1 ? ' (forward)' : g.strand === -1 ? ' (reverse)' : '';
+        lines.push(`**Strand:** ${g.strand}${strandLabel}`);
+      }
       if (g.assemblyName) lines.push(`**Assembly:** ${escapeMarkdownInline(g.assemblyName)}`);
       if (g.transcripts?.length) {
         lines.push(`\n**Transcripts (${g.transcripts.length}):**`);
         for (const t of g.transcripts) {
           const canon = t.isCanonical ? ' ★ canonical' : '';
+          const ver = t.version != null ? ` | version ${t.version}` : '';
           const loc =
             t.start != null && t.end != null
               ? ` ${t.start}-${t.end}${t.strand != null ? `:${t.strand}` : ''}`
               : '';
           const len = t.lengthInBp != null ? ` ${t.lengthInBp}bp` : '';
           lines.push(
-            `- ${escapeMarkdownInline(t.id)}${t.displayName ? ` (${escapeMarkdownInline(t.displayName)})` : ''}${canon}${t.maneSelect ? ` | MANE Select: ${escapeMarkdownInline(t.maneSelect)}` : ''}${t.biotype ? ` [${escapeMarkdownInline(t.biotype)}]` : ''}${loc}${len}`,
+            `- ${escapeMarkdownInline(t.id)}${t.displayName ? ` (${escapeMarkdownInline(t.displayName)})` : ''}${canon}${ver}${t.maneSelect ? ` | MANE Select: ${escapeMarkdownInline(t.maneSelect)}` : ''}${t.biotype ? ` [${escapeMarkdownInline(t.biotype)}]` : ''}${loc}${len}`,
           );
         }
       }

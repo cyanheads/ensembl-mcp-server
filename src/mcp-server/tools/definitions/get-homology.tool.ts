@@ -4,7 +4,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { pageOf, pastEndNotice } from '@/mcp-server/tools/paging.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
@@ -67,9 +67,7 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
       .string()
       .optional()
       .describe(
-        'Gene symbol in the source species (e.g. BRCA2, TP53). ' +
-          'Species defaults to homo_sapiens; set species for other organisms. ' +
-          'Cannot be combined with id.',
+        'Gene symbol in the source species (e.g. BRCA2, TP53). Species defaults to homo_sapiens; set species for other organisms. An ambiguous symbol matching several genes fails with ambiguous_symbol listing the candidate IDs so you can retry with id. Cannot be combined with id.',
       ),
     id: z
       .string()
@@ -187,6 +185,14 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
         'Names are lowercase_underscore (mus_musculus, not Mouse).',
     },
     {
+      reason: 'ambiguous_symbol',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The gene symbol matched several source genes in Ensembl and does not match a current gene name in that species.',
+      recovery:
+        'Pick the intended gene from the listed candidates and retry ensembl_get_homology with id set to its Ensembl gene stable ID.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'target_not_compared',
       code: JsonRpcErrorCode.ValidationError,
       when: "Both species are valid, but target_species is outside the comparison Ensembl runs for the source species, and Ensembl's pan-taxonomic comparison does not hold both species or its species list could not be read.",
@@ -210,11 +216,12 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
   ],
 
   async handler(input, ctx) {
+    const targetSpecies = input.target_species?.trim() || undefined;
     ctx.log.info('Getting homologs', {
       symbol: input.symbol,
       id: input.id,
       species: input.species,
-      targetSpecies: input.target_species,
+      targetSpecies,
       type: input.type,
       offset: input.offset,
       maxResults: input.max_results,
@@ -240,18 +247,18 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
     /** Ensembl quotes the one name it rejected, source or target species. */
     const failOnUnknownSpecies = (msg: string) => {
       if (!UNKNOWN_SPECIES.test(msg)) return;
-      const target = input.target_species;
       const [field, name] =
-        target && !msg.includes(`'${input.species}'`) && msg.includes(`'${target}'`)
-          ? ['target_species', target]
+        targetSpecies && !msg.includes(`'${input.species}'`) && msg.includes(`'${targetSpecies}'`)
+          ? ['target_species', targetSpecies]
           : ['species', input.species];
       throw ctx.fail('invalid_species', `${field} "${name}" not recognized by Ensembl.`);
     };
 
     if (idTrimmed) {
       const result = await service
-        .getHomologyById(idTrimmed, input.species, input.type, input.target_species, ctx)
+        .getHomologyById(idTrimmed, input.species, input.type, targetSpecies, ctx)
         .catch((err: unknown) => {
+          if (err instanceof McpError && err.data?.reason) throw err;
           const msg = err instanceof Error ? err.message : String(err);
           failOnUnknownSpecies(msg);
           if (/not found|no valid lookup|page not found/i.test(msg)) {
@@ -265,8 +272,9 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
     } else {
       const submittedSymbol = symbolTrimmed ?? '';
       const result = await service
-        .getHomologyBySymbol(submittedSymbol, input.species, input.type, input.target_species, ctx)
+        .getHomologyBySymbol(submittedSymbol, input.species, input.type, targetSpecies, ctx)
         .catch((err: unknown) => {
+          if (err instanceof McpError && err.data?.reason) throw err;
           const msg = err instanceof Error ? err.message : String(err);
           failOnUnknownSpecies(msg);
           // Ensembl returns {"error":"<species_name>"} for invalid gene symbols in homology endpoint
@@ -301,20 +309,20 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
 
     if (comparison === 'pan_homology') {
       fragments.push(
-        `${input.target_species} is outside the homology comparison Ensembl runs for ${input.species}, so this answer comes from Ensembl's pan-taxonomic comparison (pan_homology), whose taxonomyLevel can name a broader clade than the two species' last common ancestor.`,
+        `${targetSpecies} is outside the homology comparison Ensembl runs for ${input.species}, so this answer comes from Ensembl's pan-taxonomic comparison (pan_homology), whose taxonomyLevel can name a broader clade than the two species' last common ancestor.`,
       );
     }
     if (totalCount === 0) {
       fragments.push(
-        input.target_species
-          ? `No ${input.type} found for "${queryId}" in ${input.species} targeting ${input.target_species}. Try type=all or remove the target_species filter.`
+        targetSpecies
+          ? `No ${input.type} found for "${queryId}" in ${input.species} targeting ${targetSpecies}. Try type=all or remove the target_species filter.`
           : `No ${input.type} found for "${queryId}" in ${input.species}. Try type=all.`,
       );
     } else if (input.offset >= totalCount) {
       fragments.push(pastEndNotice('homologs', input.offset, totalCount));
     } else if (nextOffset !== undefined) {
       fragments.push(
-        `Showing ${page.length} of ${totalCount} homologs from offset ${input.offset}. Call again with offset ${nextOffset} (nextOffset) for the next page, ${input.target_species ? 'or set max_results to 0 for every remaining homolog.' : 'set max_results to 0 for every remaining homolog, or set target_species to narrow to one species.'}`,
+        `Showing ${page.length} of ${totalCount} homologs from offset ${input.offset}. Call again with offset ${nextOffset} (nextOffset) for the next page, ${targetSpecies ? 'or set max_results to 0 for every remaining homolog.' : 'set max_results to 0 for every remaining homolog, or set target_species to narrow to one species.'}`,
       );
     }
     if (missingNames) {

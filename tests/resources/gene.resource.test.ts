@@ -573,3 +573,44 @@ describe('ensemblGeneResource classifies by error code, not message text (issue 
     await expect(ensemblGeneResource.handler(params, ctx)).rejects.toBe(outage);
   });
 });
+
+describe('ensemblGeneResource resolved record versions (issue #87)', () => {
+  it('exposes numeric version on the gene and expanded transcripts and omits null versions', async () => {
+    const { value, error } = await readUpstream('ENSG00000139618', () =>
+      Response.json({
+        id: 'ENSG00000139618',
+        version: 19,
+        object_type: 'Gene',
+        display_name: 'BRCA2',
+        Transcript: [
+          { id: 'ENST00000380152', version: 8, is_canonical: 1 },
+          { id: 'ENST00000544455', version: null, is_canonical: 0 },
+        ],
+      }),
+    );
+    expect(error).toBeUndefined();
+    expect(value).toMatchObject({
+      id: 'ENSG00000139618',
+      version: 19,
+      transcripts: [
+        { id: 'ENST00000380152', version: 8, isCanonical: true },
+        { id: 'ENST00000544455', isCanonical: false },
+      ],
+    });
+    expect((value as GeneRecord).transcripts![1]).not.toHaveProperty('version');
+
+    const { value: plant } = await readUpstream('AT1G01010', () =>
+      Response.json({
+        id: 'AT1G01010',
+        version: null,
+        object_type: 'Gene',
+        display_name: 'NAC001',
+      }),
+    );
+    expect(plant).not.toHaveProperty('version');
+  });
+
+  it('documents resolved version in the resource description', () => {
+    expect(ensemblGeneResource.description).toContain('version');
+  });
+});

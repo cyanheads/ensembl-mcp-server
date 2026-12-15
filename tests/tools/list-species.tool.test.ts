@@ -3,16 +3,31 @@
  * @module tests/tools/list-species.tool.test
  */
 
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import {
+  createFetchMock,
+  createInMemoryStorage,
+  createMockContext,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensemblListSpecies } from '@/mcp-server/tools/definitions/list-species.tool.js';
+import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { SpeciesInfo } from '@/services/ensembl/types.js';
 
 const mockListSpecies = vi.fn();
 
-vi.mock('@/services/ensembl/ensembl-service.js', () => ({
-  getEnsemblService: () => ({ listSpecies: mockListSpecies }),
-}));
+/** When `real` is set, the tool runs against the real EnsemblService over a fetch fake. */
+const upstream = vi.hoisted(() => ({ real: false }));
+
+vi.mock('@/services/ensembl/ensembl-service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/ensembl/ensembl-service.js')>();
+  return {
+    ...actual,
+    getEnsemblService: () =>
+      upstream.real ? actual.getEnsemblService() : { listSpecies: mockListSpecies },
+  };
+});
 
 beforeEach(() => {
   mockListSpecies.mockReset();
@@ -350,5 +365,63 @@ describe('ensemblListSpecies optional blanks (issue #22 regression)', () => {
     expect((result.structuredContent as { totalCount: number }).totalCount).toBe(
       defaultSpecies.length,
     );
+  });
+});
+
+describe('ensemblListSpecies release exposure (issue #87)', () => {
+  it('exposes integer release on both surfaces when Ensembl supplies it and omits absent/null release', async () => {
+    const http = createFetchMock([
+      {
+        match: /^https:\/\/rest\.ensembl\.org\/info\/species/,
+        respond: () =>
+          Response.json({
+            species: [
+              {
+                name: 'homo_sapiens',
+                display_name: 'Homo sapiens',
+                common_name: 'Human',
+                taxon_id: '9606',
+                assembly: 'GRCh38',
+                division: 'EnsemblVertebrates',
+                release: 116,
+              },
+              {
+                name: 'arabidopsis_thaliana',
+                display_name: 'Arabidopsis thaliana',
+                taxon_id: '3702',
+                assembly: 'TAIR10',
+                division: 'EnsemblPlants',
+                release: null,
+              },
+              {
+                name: 'minimal_species',
+              },
+            ],
+          }),
+      },
+    ]);
+    http.install();
+    upstream.real = true;
+    initEnsemblService({} as AppConfig, createInMemoryStorage());
+    try {
+      const result = await runToolContract(ensemblListSpecies, {});
+      expect(result.isError).toBeUndefined();
+      const sc = result.structuredContent as PageSc;
+      const byName = new Map(sc.species.map((s) => [s.name, s]));
+      expect(byName.get('homo_sapiens')?.release).toBe(116);
+      expect(byName.get('arabidopsis_thaliana')).not.toHaveProperty('release');
+      expect(byName.get('minimal_species')).not.toHaveProperty('release');
+
+      const text = textOf(result);
+      expect(text).toContain('- Release: 116');
+      expect(text.split('- Release:').length - 1).toBe(1);
+    } finally {
+      upstream.real = false;
+      http.restore();
+    }
+  });
+
+  it('documents release in the tool description', () => {
+    expect(ensemblListSpecies.description).toContain('release');
   });
 });
