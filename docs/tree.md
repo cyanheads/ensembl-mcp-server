@@ -1,6 +1,6 @@
 # ensembl-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 20:57:26
+Generated on: 2026-12-15 06:30:40
 
 ```text
 ensembl-mcp-server/
@@ -204,7 +204,8 @@ ensembl-mcp-server/
 │   │   ├── lookup-gene.upstream.test.ts
 │   │   ├── predict-variant.tool.test.ts
 │   │   ├── query-region.tool.test.ts
-│   │   └── query-region.upstream.test.ts
+│   │   ├── query-region.upstream.test.ts
+│   │   └── region-grammar.test.ts
 │   └── index.test.ts
 ├── .dockerignore
 ├── .env.example

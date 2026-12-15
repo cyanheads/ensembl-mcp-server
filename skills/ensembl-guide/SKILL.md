@@ -4,7 +4,7 @@ description: Gates and identifier chains for the ensembl_* tools. Covers checkin
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -28,9 +28,9 @@ Not here: population allele frequencies (colocated VEP records carry IDs, clinic
 
 **Confirm the assembly before you pass a coordinate.** Every coordinate this server reads or returns is on the assembly it reports as `assemblyName` (GRCh38 for human on the default endpoint). The server does not reject a GRCh37/hg19 position. It reads it as GRCh38, where it lands on other genes: BRCA2's GRCh37 locus, queried here, returns a lncRNA and a pseudogene, not BRCA2. Before you use a position from a paper, a VCF, a clinical report, or a genome browser, confirm which build it is on. For a GRCh37 variant, enter through its rsID or a transcript HGVS instead, and the server places it on its own assembly. A genomic HGVS (`g.`) states its reference base, so VEP rejects it where that base differs. Region+allele input states no reference base, so VEP annotates it wherever it lands.
 
-**Coordinates are 1-based and inclusive.** `start` and `end` are both in the region: 17:7661779-7661798 is 20 bases. Add 1 to the start of a BED interval, which is 0-based and half-open, before you pass it.
+**Coordinates are 1-based and inclusive.** `start` and `end` are both in the region (`end` must be at least 1): 17:7661779-7661798 is 20 bases. Add 1 to the start of a BED interval, which is 0-based and half-open, before you pass it. When Ensembl clips a requested interval to sequence bounds or `N`-pads flank expansion past them, `notice` reports the effective 1-based interval or leading/trailing `N` counts.
 
-**Check the transcript version in an HGVS string.** A transcript HGVS with an older version (`ENST00000380152.7:c.…` when `.8` is current) is annotated against the current transcript, with no warning. When the version matters, compare it with `canonicalTranscript` from ensembl_lookup_gene.
+**Check the transcript or protein version in an HGVS string.** Ensembl annotates a versioned HGVS (`ENST00000380152.7:c.…` when `.8` is current) against the current release. For versioned Ensembl transcript and protein IDs (`ENST…`, `ENSP…`, `ENSMUST…`, etc.), `ensembl_predict_variant` compares the returned `hgvsc`/`hgvsp` and emits a `notice` naming both the submitted and annotated versions when they differ. Read that notice — or compare against `canonicalTranscript` and `version` from `ensembl_lookup_gene` — before assuming a prediction applies to an older coordinate version.
 
 **Find a gene's counterpart in another species with ensembl_get_homology, not by looking up the human symbol there.** A symbol lookup in another species only matches names. Human TP53 in mouse resolves to Trp53 through a synonym. Human SOX9 in zebrafish returns `not_found`, although zebrafish has two SOX9 orthologs.
 

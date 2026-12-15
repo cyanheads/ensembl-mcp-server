@@ -35,9 +35,9 @@ Gene, sequence, and variant data for vertebrates and other model organisms from 
 
 | Tool | Description |
 |:-----|:------------|
-| `ensembl_list_species` | List species supported by Ensembl with display name, common name, assembly, taxon ID, and division |
-| `ensembl_lookup_gene` | Resolve a gene by symbol (synonyms and former symbols included) + species or by stable ID to its Ensembl ID, genomic location, biotype, and transcript list |
-| `ensembl_get_sequence` | Fetch the DNA, cDNA, CDS, or protein sequence for a gene, transcript, protein, or genomic region |
+| `ensembl_list_species` | List species supported by Ensembl with display name, common name, assembly, taxon ID, division, and release |
+| `ensembl_lookup_gene` | Resolve a gene by symbol (synonyms and former symbols included) + species or by stable ID to its Ensembl ID, resolved version, genomic location, biotype, and transcript list |
+| `ensembl_get_sequence` | Fetch the DNA, cDNA, CDS, or protein sequence for a gene, transcript, protein, exon, or genomic region |
 | `ensembl_query_region` | Find genomic features (genes, transcripts, variants, regulatory elements, exons) overlapping a chromosomal region |
 | `ensembl_predict_variant` | Predict functional consequences of a sequence variant using the Ensembl Variant Effect Predictor (VEP) |
 | `ensembl_get_homology` | Find orthologs and/or paralogs of a gene across species with percent identity and taxonomy level |
@@ -47,8 +47,8 @@ Gene, sequence, and variant data for vertebrates and other model organisms from 
 
 | Resource | Description |
 |:---|:---|
-| `ensembl://gene/{id}` | Gene record by stable ID (`ENSG…`, or the species' own form: `AT1G01010`, `FBgn0000042`, `LRG_1`) — location, biotype, description, and transcript list |
-| `ensembl://transcript/{id}` | Transcript record by stable ID (`ENST…`, or the species' own form: `AT1G01010.1`, `FBtr0070823`, `LRG_1t1`) — parent gene, location, biotype, canonical flag, and length |
+| `ensembl://gene/{id}` | Gene record by stable ID (`ENSG…`, or the species' own form: `AT1G01010`, `FBgn0000042`, `LRG_1`) — resolved version (when supplied), location, biotype, description, and transcript list |
+| `ensembl://transcript/{id}` | Transcript record by stable ID (`ENST…`, or the species' own form: `AT1G01010.1`, `FBtr0070823`, `LRG_1t1`) — resolved version (when supplied), parent gene, location, biotype, canonical flag, and length |
 | `ensembl://species` | Supported Ensembl species for the endpoint default division (vertebrates on the default endpoint) |
 | `ensembl://species/{division}` | Supported species in one division (`EnsemblVertebrates`, `EnsemblPlants`, `EnsemblFungi`, `EnsemblMetazoa`, `EnsemblProtists`) |
 
@@ -62,20 +62,20 @@ The species resources return the first 50 species by internal name; the `ensembl
 
 ## Capability reference
 
-Ensembl's stable-ID endpoints answer a versioned ID (`ENSG00000139618.19`) as not found, so every tool and resource that takes an Ensembl stable ID drops a trailing `.N` from an `ENS…` ID, or from an LRG transcript or translation ID (`LRG_1t1.1`, `LRG_1p1.12`), before the request and returns the current version. HGVS input to `ensembl_predict_variant` (`ENST00000380152.8:c.2T>A`) keeps its version, and IDs from other sources (`AT3G52430.1`) are forwarded unchanged.
+Ensembl's stable-ID endpoints answer a versioned ID (`ENSG00000139618.19`) as not found, so every tool and resource that takes an Ensembl stable ID drops a trailing `.N` from an `ENS…` ID, or from an LRG transcript or translation ID (`LRG_1t1.1`, `LRG_1p1.12`), before the request, resolves the current record, and exposes its numeric `version` when Ensembl supplies one (omitted when absent or `null`, as on versionless IDs like `AT2G18790.1` or genomic regions). HGVS input to `ensembl_predict_variant` (`ENST00000380152.8:c.2T>A`) keeps its version (with a `notice` when Ensembl annotates a different Ensembl transcript or protein version), and IDs from other sources (`AT3G52430.1`) are forwarded unchanged.
 
 ### `ensembl_list_species` <sub>tool</sub>
 
 - Optional `division` (`EnsemblVertebrates`, `EnsemblPlants`, `EnsemblFungi`, `EnsemblMetazoa`, `EnsemblProtists`; omitted, the endpoint default — vertebrates, ~356 species on GRCh38) and `nameContains`, a substring match against name, display name, and common name
-- Returns the internal name every other tool expects (`homo_sapiens`), plus display name, common name, taxon ID, assembly, and division
+- Returns the internal name every other tool expects (`homo_sapiens`), plus display name, common name, taxon ID, assembly, division, and optional numeric Ensembl `release`
 - Sorted by internal name and paged by `offset` (default `0`) and `max_results` (default `25`, `0` uncapped); `totalCount` reports every match, and `nextOffset` is where the next page starts when more follow
 
 ---
 
 ### `ensembl_lookup_gene` <sub>tool</sub>
 
-- Exactly one of `symbol` (+ `species`, default `homo_sapiens`), `id`, `ids`, or `symbols` (up to 1,000 submitted items; first 20 distinct trimmed queries processed); `expand_transcripts` (default `false`) adds the transcript list with biotype and canonical flag
-- `canonicalTranscript` identifies the canonical transcript without expansion; transcript-ID lookups also return `parentGeneId`. Expanded transcripts include `maneSelect` RefSeq accessions when available (BRCA2: `ENST00000380152.8`, `NM_000059.4`)
+- Exactly one of `symbol` (+ `species`, default `homo_sapiens`), `id`, `ids`, or `symbols` (up to 1,000 submitted items; first 20 distinct trimmed queries processed); `expand_transcripts` (default `false`) adds the transcript list with `version` (when supplied), biotype, and canonical flag
+- `canonicalTranscript` identifies the canonical transcript without expansion; transcript-ID lookups also return `parentGeneId`, and gene, transcript, batch, and candidate records carry optional numeric `version` when Ensembl supplies one. Expanded transcripts include `maneSelect` RefSeq accessions when available (BRCA2: `ENST00000380152.8`, `NM_000059.4`)
 - A symbol that is not a current gene name falls back to synonyms and former symbols (`HER2` → `ERBB2`), reported as `matchedAlias`; a name shared by several genes (`MDR1`) returns `ambiguous` with candidates to retry by `id`
 - A single lookup returns `gene` (or `ambiguous`); a `batch` returns ordered `succeeded` items carrying the submitted `query`, `failed` items with `query`, `reason` (`not_found`, `ambiguous` with `candidates`, `wrong_object_type`, or `unavailable`), `error`, and `recovery`, and `omitted` queries past the processing cap. Omitted queries are never requested or reported as failed; resubmit them separately. Non-gene, non-transcript stable IDs (e.g. `Translation`/`ENSP…`, `Exon`/`ENSE…`) are rejected as `wrong_object_type`, keyed on Ensembl's `object_type`. Errors: `not_found`, `wrong_object_type`, `invalid_species`, `no_input`, `conflicting_input`
 
@@ -83,38 +83,39 @@ Ensembl's stable-ID endpoints answer a versioned ID (`ENSG00000139618.19`) as no
 
 ### `ensembl_get_sequence` <sub>tool</sub>
 
-- A stable ID (`ENSG…`/`ENST…`/`ENSP…`) or a region (`species:chr:start-end`, or `chr:start-end` with `species`; at most 10,000,000 bases); `type` is `genomic` (default), `cdna`, `cds`, or `protein` — `cdna` and `cds` from a transcript ID only, `protein` from a transcript or protein ID; `expand_5prime`/`expand_3prime` add flanking bases
-- Regions take a `:1`/`:-1` strand suffix (`1:1000000-1000020:-1` returns the reverse complement); the mitochondrion is `MT` in vertebrates (`mitochondrion_genome` in Drosophila, `MtDNA` in C. elegans), and `M`/`chrM` are rejected as `invalid_region` where they would not resolve to it
-- Returns a window set by `offset` (default `0`) and `max_length` (default `10000`, `0` uncapped); `length` is the full sequence length, and `truncated`/`nextOffset` say where to resume
-- Errors: `not_found`, `type_mismatch` (also a protein ID asked for `genomic`/`cdna`/`cds`, or a non-coding transcript asked for `protein`/`cds`), `invalid_species`, `missing_species`, `invalid_region` (also an id with a colon that is not a valid region)
+- A stable ID (`ENSG…`/`ENST…`/`ENSP…`/`ENSE…`) or a region (`species:chr:start-end`, or `chr:start-end` with `species`; 1-based coordinates with `end >= 1` and at most 10,000,000 bases); `type` is `genomic` (default), `cdna`, `cds`, or `protein` — `cdna` on transcripts or exons, `cds` on coding transcripts, `protein` on coding transcripts or protein IDs; `expand_5prime`/`expand_3prime` add flanking bases
+- Regions take a `:1`/`:-1` strand suffix (`1:1000000-1000020:-1` returns the reverse complement); the mitochondrion is `MT` in vertebrates (`mitochondrion_genome` in Drosophila, `MtDNA` in C. elegans), and `M`/`chrM` are rejected as `invalid_region` where they would not resolve to it. When Ensembl clips a requested region to 1-based sequence bounds or `N`-pads a flank past sequence-region bounds, `notice` reports the requested vs effective bounds or leading/trailing `N` counts (included in `length`)
+- Returns a window set by `offset` (default `0`) and `max_length` (default `10000`, `0` uncapped), plus optional numeric `version` on stable-ID queries (omitted for regions and versionless IDs); `length` is the full sequence length, and `truncated`/`nextOffset` say where to resume
+- Errors: `not_found`, `type_mismatch` (also a protein ID asked for `genomic`/`cdna`/`cds`, an exon ID asked for `cds`/`protein` — use the exon row's `parentId` transcript — or a non-coding transcript asked for `protein`/`cds`), `invalid_species`, `missing_species`, `invalid_region` (also an id with a colon that is not a valid region, reversed coordinates, or `end` of `0`)
 
 ---
 
 ### `ensembl_query_region` <sub>tool</sub>
 
-- `region` as `species:chr:start-end`, or `chr:start-end` with `species` (at most 5,000,000 bases; reversed coordinates are rejected; mitochondrion naming as in `ensembl_get_sequence`); `feature` defaults to `["gene"]` and also accepts `transcript`, `variation`, `regulatory`, `exon`; optional case-sensitive `biotype` filter (`protein_coding`, `lncRNA`), applied to gene, transcript, and exon features only (an exon by its parent transcript's biotype); variation and regulatory features come back unfiltered, with a notice. An empty filtered result suggests removing the filter without inferring the locus is intergenic
-- Features come in one fixed order (requested feature type, then start, end, ID, parent transcript), paged by `offset` (default `0`) and `max_results` (default `25`). `0` or a value above 5,000 returns 5,000 features and says so; with `ENSEMBL_CLAMP_LIMITS=false` the schema advertises 5,000 as the maximum and rejects larger values instead. `totalCount` reports the true count and `nextOffset` where the next page starts. Ensembl has no paging of its own, so every page re-reads the full overlap set; a 5,000-row variation page is about 0.75 MB
+- `region` as `species:chr:start-end`, or `chr:start-end` with `species` (1-based coordinates with `end >= 1` and at most 5,000,000 bases; reversed coordinates and `end` of `0` are rejected; mitochondrion naming as in `ensembl_get_sequence`; clipped intervals disclose requested vs effective 1-based bounds in `notice`); `feature` defaults to `["gene"]` and also accepts `transcript`, `variation`, `regulatory`, `exon`; optional case-sensitive `biotype` filter (`protein_coding`, `lncRNA`; trimmed, with whitespace-only omitted), applied to gene, transcript, and exon features only (an exon by its parent transcript's biotype); variation and regulatory features come back unfiltered, with a notice. An empty filtered result suggests removing the filter without inferring the locus is intergenic
+- Features carry `strand` (`1` forward, `-1` reverse, `0` unstranded) when supplied, come in one fixed order (requested feature type, then start, end, ID, parent transcript), and are paged by `offset` (default `0`) and `max_results` (default `25`). `0` or a value above 5,000 returns 5,000 features and says so; with `ENSEMBL_CLAMP_LIMITS=false` the schema advertises 5,000 as the maximum and rejects larger values instead. `totalCount` reports the true count and `nextOffset` where the next page starts. Ensembl has no paging of its own, so every page re-reads the full overlap set; a 5,000-row variation page is about 0.75 MB
 - `assemblyName` names the coordinates' assembly, and exon rows carry `parentId` and `rank`. Errors: `invalid_region`, `invalid_species`, `missing_species`
 
 ---
 
 ### `ensembl_predict_variant` <sub>tool</sub>
 
-- `variant` as HGVS (transcript-relative or genomic), region+allele (`chr:start-end[:strand]/allele` or `chr:start:end[:strand]/allele`; strand defaults to `1`), or a dbSNP rsID. Malformed region ranges (`start > end + 1`, non-positive/non-numeric bounds, invalid strand, empty allele) fail locally as `invalid_notation`
+- `variant` as HGVS without `/` (transcript-relative or genomic), region+allele with a single alternate allele (`chr:start-end[:strand]/allele` or `chr:start:end[:strand]/allele`; strand defaults to `1`; pass only the alternate allele, not `REF/ALT`, and make one call per alternate allele), or a dbSNP rsID. Malformed region ranges (`start > end + 1`, non-positive/non-numeric bounds, invalid strand, empty allele), extra `/` in region alleles, any `/` in non-region inputs, and `M`/`chrM` in region+allele inputs where Ensembl does not resolve them to the mitochondrion (HGVS unchanged) fail as `invalid_notation`
+- Region+allele coordinates are checked against the cached sequence-region length: a location wholly past the end fails as `not_found`, a range extending past the end emits a notice (Ensembl pads past-the-end reference bases with `N`), and a terminal insertion (`start = length + 1`, `end = length`) succeeds with no notice; an unavailable length lookup degrades cleanly. When a versioned Ensembl transcript or protein HGVS (`ENST…`, `ENSP…`, `ENSMUST…`) is annotated against a different version by Ensembl, `notice` reports both the submitted and annotated versions
 - Returns the most severe consequence, per-transcript impact (HIGH/MODERATE/LOW/MODIFIER), and colocated known variants with clinical significance. Errors: `invalid_notation`, `not_found`, `invalid_species`
 - A region+allele input on strand `-1` has its allele reverse-complemented and is sent on the forward strand, with a notice; `-` and structural-variant terms (`DUP`, `DEL`) pass unchanged. A `-1` allele that equals the forward reference fails as `invalid_notation`, naming the forward request
 - Each record and each colocated variant reports `strand`, and its alleles (`alleleString`, `variantAllele`, `clinicalSignificanceByAllele` keys) read on that strand. A transcript or protein HGVS on a reverse-strand gene reports `-1`. A notice appears when a record's strand differs from a colocated variant's
 - Requests HGVS, canonical and MANE annotations on every input route. Consequences retain `variantAllele`, optional `canonical`/`maneSelect`, HGVS and available SIFT/PolyPhen prediction-score pairs, with scores shown as Ensembl stores them (`0`, not `0.000`); records retain `alleleString`
 - Colocated `clinicalSignificance` is aggregate, not a classification of the submitted allele. `clinicalSignificanceByAllele` preserves explicit per-allele terms and `clinicalSignificanceReferenceAllele` identifies their reference allele; absent annotations remain omitted. An empty allele key in Ensembl's per-allele terms is read as the deletion allele `-` when a colocated alternate allele is `-` or an anchored pure deletion (single-base, multi-base, right-, or two-sided anchor); insertions, delins, and malformed keys attribute nothing
-- `max_transcript_consequences` and `max_pubmed_ids_per_variant` (default `10` each, `0` uncapped; `include_all_colocated_pubmed` lifts the PubMed cap) bound the result, while `transcriptConsequencesTotal` and `pubmedTotal` report the full counts
+- `max_transcript_consequences` and `max_pubmed_ids_per_variant` (default `10` each, `0` uncapped; `include_all_colocated_pubmed` lifts the PubMed cap) bound the result, while `transcriptConsequencesTotal` and `pubmedTotal` report the full counts; the truncation notice names only the cap(s) that fired
 
 ---
 
 ### `ensembl_get_homology` <sub>tool</sub>
 
-- Exactly one of `symbol` (+ `species`, default `homo_sapiens`) or `id`; `type` is `orthologues` (default), `paralogues`, or `all`; optional `target_species` filter
+- Exactly one of `symbol` (+ `species`, default `homo_sapiens`) or `id`; `type` is `orthologues` (default), `paralogues`, or `all`; optional `target_species` filter (trimmed; whitespace-only omitted). When a `symbol` matches several source genes, the current symbol is resolved via lookup; if still ambiguous, the call fails as `ambiguous_symbol` listing candidate IDs and display names to retry by `id`
 - A `target_species` outside the comparison Ensembl runs for the source species (a fly gene to `homo_sapiens`) is answered from Ensembl's pan-taxonomic comparison when it holds both species, with a notice saying so
-- Homologs keep Ensembl's own order, which starts with the closest relatives and is stable across calls, and are paged by `offset` (default `0`) and `max_results` (default `25`; `0` returns every homolog from `offset`). `totalCount` reports the true count and `nextOffset` where the next page starts. Errors: `not_found`, `invalid_species` (unknown `species` or `target_species`), `target_not_compared` (a target outside the source species' comparison that the pan-taxonomic comparison cannot answer), `no_input`, `conflicting_input`
+- Homologs keep Ensembl's own order, which starts with the closest relatives and is stable across calls, and are paged by `offset` (default `0`) and `max_results` (default `25`; `0` returns every homolog from `offset`). `totalCount` reports the true count and `nextOffset` where the next page starts. Errors: `not_found`, `invalid_species` (unknown `species` or `target_species`), `ambiguous_symbol`, `target_not_compared` (a target outside the source species' comparison that the pan-taxonomic comparison cannot answer), `no_input`, `conflicting_input`
 - `percId` and `percPos` are shown as Ensembl stores them
 - Each row retains optional `targetProteinId` for `ensembl_get_sequence` with `type:"protein"`. Optional `targetSymbol` comes from a lookup of the returned page's distinct gene IDs, five per request and three requests at a time, sharing one ten-second budget bounded by the call's remaining deadline, with no retries. Missing names or failed lookups retain every primary homolog with a notice; cancellation still aborts
 
@@ -122,8 +123,8 @@ Ensembl's stable-ID endpoints answer a versioned ID (`ENSG00000139618.19`) as no
 
 ### `ensembl_get_xrefs` <sub>tool</sub>
 
-- `id` (`ENSG…`/`ENST…`/`ENSP…`) required; optional `dbname` filter (e.g. `HGNC`, `Uniprot_gn`, `Uniprot/SWISSPROT` for the reviewed UniProt accession on the translation, `EntrezGene`, `MIM_GENE`, `RefSeq_mRNA`, `Reactome_gene` for gene pathways, `Reactome` for translation pathways, `GO`)
-- Default `all_levels:false` queries the requested object's level. Set `all_levels:true` to include a gene's transcript and translation references, independently of `dbname`; for example, gene-level `RefSeq_mRNA` may need this or a transcript ID. Cross-references keep Ensembl's own order (gene-level entries first, then transcript and translation entries) and are paged by `offset` (default `0`) and `max_results` (default `25`). `0` or a value above 5,000 returns 5,000 cross-references and says so; with `ENSEMBL_CLAMP_LIMITS=false` the schema advertises 5,000 as the maximum and rejects larger values instead. `totalCount` reports the full match count and `nextOffset` where the next page starts. Empty lists remain successful with `totalCount:0`. Errors: `not_found`
+- `id` (`ENSG…`/`ENST…`/`ENSP…`) required; optional `dbname` filter for one specific external database without `%` wildcards (preserving literal `_`, `/`, and spaces — e.g. `HGNC`, `Uniprot_gn`, `Uniprot/SWISSPROT` for the reviewed UniProt accession on the translation, `EntrezGene`, `MIM_GENE`, `RefSeq_mRNA`, `Reactome_gene` for gene pathways, `Reactome` for translation pathways, `GO`)
+- Default `all_levels:false` queries the requested object's level. Set `all_levels:true` to include a gene's transcript and translation references, independently of `dbname`; for example, gene-level `RefSeq_mRNA` may need this or a transcript ID. Cross-references keep Ensembl's own order (gene-level entries first, then transcript and translation entries) and are paged by `offset` (default `0`) and `max_results` (default `25`). `0` or a value above 5,000 returns 5,000 cross-references and says so; with `ENSEMBL_CLAMP_LIMITS=false` the schema advertises 5,000 as the maximum and rejects larger values instead. `totalCount` reports the full match count and `nextOffset` where the next page starts. Empty lists remain successful with `totalCount:0`. Errors: `not_found`, `invalid_dbname`
 - Each reference carries how Ensembl assigned it (`infoType`: `DIRECT`, `DEPENDENT`, `PROJECTION`, …; `infoText`: its source, such as `UniProt` or the ortholog a projection came from) and its evidence codes (`linkageTypes`, GO evidence such as `IDA` or `IEA`) when supplied, so `GO` and `Projected GO` rows, and experimental and electronic annotations, stay distinct on both surfaces
 
 ---
@@ -131,21 +132,21 @@ Ensembl's stable-ID endpoints answer a versioned ID (`ENSG00000139618.19`) as no
 ### `ensembl://gene/{id}` <sub>resource</sub>
 
 - `id` is a gene stable ID (`ENSG…`, or the species' own form: `AT1G01010`, `FBgn0000042`, `YFL039C`, `LRG_1`); a version suffix on an `ENS…` ID is optional and dropped
-- Returns location, biotype, description, and transcript list. An ID Ensembl holds as a transcript, translation, or exon is refused as `wrong_object_type`, naming the type found, its parent, and where to read it. Errors: `not_found`, `wrong_object_type`
+- Returns resolved `version` (when supplied), location, biotype, description, and transcript list (each with resolved `version` when supplied). An ID Ensembl holds as a transcript, translation, or exon is refused as `wrong_object_type`, naming the type found, its parent, and where to read it. Errors: `not_found`, `wrong_object_type`
 
 ---
 
 ### `ensembl://transcript/{id}` <sub>resource</sub>
 
 - `id` is a transcript stable ID (`ENST…`, or the species' own form: `AT1G01010.1`, `FBtr0070823`, `YFL039C_mRNA`, `LRG_1t1`); a version suffix on an `ENS…` or LRG ID is optional and dropped
-- Returns parent gene, location, biotype, canonical flag, and length. An ID Ensembl holds as a gene, translation, or exon is refused as `wrong_object_type`, naming the type found, its parent, and where to read it. Errors: `not_found`, `wrong_object_type`
+- Returns resolved `version` (when supplied), parent gene, location, biotype, canonical flag, and length. An ID Ensembl holds as a gene, translation, or exon is refused as `wrong_object_type`, naming the type found, its parent, and where to read it. Errors: `not_found`, `wrong_object_type`
 
 ---
 
 ### `ensembl://species` <sub>resource</sub>
 
 - No parameters — covers the endpoint default division (vertebrates, ~356 species on the default GRCh38 endpoint)
-- Returns the first 50 species by internal name with `totalCount`, `shown`, and `truncated`; a truncated body's `notice` points to `ensembl_list_species` (`offset`, `max_results`) for the rest
+- Returns the first 50 species by internal name (including optional Ensembl `release`) with `totalCount`, `shown`, and `truncated`; a truncated body's `notice` points to `ensembl_list_species` (`offset`, `max_results`) for the rest
 - For a named division, read `ensembl://species/{division}` instead
 
 ---
@@ -153,14 +154,14 @@ Ensembl's stable-ID endpoints answer a versioned ID (`ENSG00000139618.19`) as no
 ### `ensembl://species/{division}` <sub>resource</sub>
 
 - `division` required: `EnsemblVertebrates`, `EnsemblPlants`, `EnsemblFungi`, `EnsemblMetazoa`, or `EnsemblProtists`
-- Returns that division's first 50 species by internal name — internal name, display name, assembly, taxon ID, and division — with `totalCount`, `shown`, and `truncated`; a truncated body's `notice` points to `ensembl_list_species` (`division`, `offset`, `max_results`) for the rest
+- Returns that division's first 50 species by internal name — internal name, display name, assembly, taxon ID, division, and optional Ensembl `release` — with `totalCount`, `shown`, and `truncated`; a truncated body's `notice` points to `ensembl_list_species` (`division`, `offset`, `max_results`) for the rest
 
 ---
 
 ### `ensembl_gene_dossier` <sub>prompt</sub>
 
-- Arguments: `gene_symbol` required; `species` optional (default `homo_sapiens`)
-- Sequences a 7-step workflow: resolve the gene → fetch the protein sequence → find variants in the locus → predict variant consequences → find model-organism orthologs → get external database IDs → synthesize the dossier
+- Arguments: `gene_symbol` required (trimmed; blank rejected); `species` optional (blank defaults to `homo_sapiens`)
+- Sequences a 7-step workflow: resolve the gene → fetch the protein sequence (recording protein N/A and continuing when untranslated) → find variants in the locus → predict variant consequences (passing `species` on every call) → find model-organism orthologs → get external database IDs (`max_results=5000` at gene level for species nomenclature IDs, plus `Uniprot/SWISSPROT` on translated genes) → synthesize the dossier
 
 ## Features
 
