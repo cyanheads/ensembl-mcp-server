@@ -151,7 +151,9 @@ describe('VEP annotation preservation', () => {
         'G: other, likely_benign',
       ])
         expect(text).toContain(value);
-      const query = new URL(http.calls[0]!.request.url).searchParams;
+      const vepCall = http.calls.find((c) => new URL(c.request.url).pathname.startsWith('/vep/'));
+      expect(vepCall).toBeDefined();
+      const query = new URL(vepCall!.request.url).searchParams;
       expect(Object.fromEntries(query)).toEqual({ hgvs: '1', canonical: '1', mane: '1' });
       const structured = result.structuredContent as {
         results: {

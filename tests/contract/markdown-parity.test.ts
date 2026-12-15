@@ -18,8 +18,9 @@ import { readMarkdownText } from '../helpers/read-markdown.js';
 
 const getXrefsById = vi.fn();
 const predictVariantRegion = vi.fn();
+const getRegionInfo = vi.fn().mockResolvedValue(undefined);
 vi.mock('@/services/ensembl/ensembl-service.js', () => ({
-  getEnsemblService: () => ({ getXrefsById, predictVariantRegion }),
+  getEnsemblService: () => ({ getXrefsById, predictVariantRegion, getRegionInfo }),
 }));
 
 const marker = 'A*p* [label](https://example.com) <b>tag</b> `code` | ~tilde~';
@@ -319,18 +320,20 @@ describe('CommonMark result parity', () => {
         colocatedVariants: [{ id: marker, strand: 1 }],
       },
     ]);
-    const variant = `1:1:1:-1/${marker}`;
+    const alleleMarker = 'A*p* [label](example.com) <b>tag `code` | ~tilde~';
+    const variant = `1:1:1:-1/${alleleMarker}`;
     const result = await runToolContract(ensemblPredictVariant, { variant });
     const { notice } = result.structuredContent as { notice: string };
-    expect(notice).toContain(`sent 1:1:1:1/${marker} for ${variant}.`);
+    expect(notice).toContain(`sent 1:1:1:1/${alleleMarker} for ${variant}.`);
     expect(notice).toContain(
       `Strands differ: ${marker} (strand -1) vs colocated ${marker} (strand 1).`,
     );
     const markdown = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
     const text = readMarkdownText(markdown);
     expect(text).toContain(notice);
-    // The notice carries four markers; format() renders the record heading and the colocated id.
-    expect(text.split(marker).length - 1).toBe(6);
+    // The notice carries two alleleMarkers + two markers; format() renders the record heading and the colocated id.
+    expect(text.split(alleleMarker).length - 1).toBe(2);
+    expect(text.split(marker).length - 1).toBe(4);
     expect(
       parser
         .parse(markdown, {})

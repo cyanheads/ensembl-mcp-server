@@ -21,6 +21,8 @@ import { readMarkdownText } from '../helpers/read-markdown.js';
 const mockPredictVariantHgvs = vi.fn();
 const mockPredictVariantRegion = vi.fn();
 const mockPredictVariantId = vi.fn();
+const mockCheckMitochondrionAlias = vi.fn();
+const mockGetRegionInfo = vi.fn();
 
 /** When `real` is set, the tool runs against the real EnsemblService over a fetch fake. */
 const upstream = vi.hoisted(() => ({ real: false }));
@@ -36,6 +38,8 @@ vi.mock('@/services/ensembl/ensembl-service.js', async (importOriginal) => {
             predictVariantHgvs: mockPredictVariantHgvs,
             predictVariantRegion: mockPredictVariantRegion,
             predictVariantId: mockPredictVariantId,
+            checkMitochondrionAlias: mockCheckMitochondrionAlias,
+            getRegionInfo: mockGetRegionInfo,
           },
   };
 });
@@ -209,15 +213,36 @@ describe('ensemblPredictVariant', () => {
     expect(mockPredictVariantId).not.toHaveBeenCalled();
   });
 
-  it('throws not_found for an unknown rsID (issue #11)', async () => {
+  it('throws not_found for an unknown rsID naming the species (issues #11, #84)', async () => {
     mockPredictVariantId.mockRejectedValueOnce(
       new Error("No variant found with ID 'rs99999999999'"),
     );
     const ctx = createMockContext({ errors: ensemblPredictVariant.errors });
     const input = ensemblPredictVariant.input.parse({ variant: 'rs99999999999' });
     await expect(ensemblPredictVariant.handler(input, ctx)).rejects.toMatchObject({
+      message: expect.stringContaining('not found in dbSNP for homo_sapiens'),
       data: { reason: 'not_found' },
     });
+
+    mockPredictVariantId.mockRejectedValueOnce(
+      new Error("No variant found with ID 'rs99999999999'"),
+    );
+    const mouseResult = await runToolContract(ensemblPredictVariant, {
+      variant: 'rs99999999999',
+      species: 'mus_musculus',
+    });
+    expect(mouseResult.isError).toBe(true);
+    expect(mouseResult.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('not found in dbSNP for mus_musculus'),
+        data: { reason: 'not_found' },
+      },
+    });
+    const text = (mouseResult.content ?? [])
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain('not found in dbSNP for mus_musculus');
   });
 
   it('defaults species to homo_sapiens', () => {
@@ -452,7 +477,15 @@ describe('ensemblPredictVariant blank identifiers (issue #22)', () => {
 
 describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () => {
   const VEP = /^https:\/\/rest\.ensembl\.org\/vep\//;
+  const ASSEMBLY = /^https:\/\/rest\.ensembl\.org\/info\/assembly\//;
   let http: FetchMockHarness;
+
+  const vepCalls = () => http.calls.filter((c) => VEP.test(c.request.url));
+  const allowInRangeAssembly = (length = 200_000_000) =>
+    http.route({
+      match: ASSEMBLY,
+      respond: () => Response.json({ length, assembly_name: 'GRCh38' }),
+    });
 
   beforeEach(() => {
     upstream.real = true;
@@ -509,6 +542,13 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
   ])(
     'maps the region+allele rejection of %s to its declared reason',
     async (_label, variant, error, reason, code) => {
+      http.route({
+        match: ASSEMBLY,
+        respond: (req) =>
+          req.url.endsWith('/1000')
+            ? Response.json({ error: 'No slice found for location 1000' }, { status: 400 })
+            : Response.json({ length: 200_000_000, assembly_name: 'GRCh38' }),
+      });
       rejectWith(error);
       const result = await runToolContract(ensemblPredictVariant, { variant });
 
@@ -521,8 +561,8 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       expect(readMarkdownText(text)).toContain(`Recovery: ${recovery(reason)}`);
       expect(text).toContain(`(reason ${reason})`);
       // A 400 input rejection is answered once, never retried as an outage.
-      expect(http.calls).toHaveLength(1);
-      expect(http.calls[0]?.request.url).toBe(
+      expect(vepCalls()).toHaveLength(1);
+      expect(vepCalls()[0]?.request.url).toBe(
         `https://rest.ensembl.org/vep/homo_sapiens/region/${encodeURIComponent(variant.split('/')[0]!)}/${variant.split('/')[1]}?hgvs=1&canonical=1&mane=1`,
       );
     },
@@ -533,6 +573,14 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
     ['HGVS', 'ENST00000380152.8:c.2T>A', '/hgvs/'],
     ['rsID', 'rs334', '/id/'],
   ])('maps an unknown species on the %s path to invalid_species', async (_path, variant, route) => {
+    http.route({
+      match: ASSEMBLY,
+      respond: () =>
+        Response.json(
+          { error: "Can not find internal name for species 'not_a_species'" },
+          { status: 400 },
+        ),
+    });
     rejectWith("Can not find internal name for species 'not_a_species'");
     const result = await runToolContract(ensemblPredictVariant, {
       variant,
@@ -550,11 +598,12 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
     const text = contentText(result);
     expect(text).toContain('not_a_species');
     expect(text).toContain('(reason invalid_species)');
-    expect(http.calls).toHaveLength(1);
-    expect(http.calls[0]?.request.url).toContain(`/vep/not_a_species${route}`);
+    expect(vepCalls()).toHaveLength(1);
+    expect(vepCalls()[0]?.request.url).toContain(`/vep/not_a_species${route}`);
   });
 
   it('classifies a long echoed rejection in linear time', async () => {
+    allowInRangeAssembly();
     // Fragments of every pattern the region path and the service test, none completed.
     const unit = 'matches referenc allele must b no slice foun internal name for specie ';
     const cpuMicros = async (size: number) => {
@@ -762,11 +811,12 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
     ])(
       'exposes the reported strands for $label input and passes alleles through',
       async ({ variant, route, strand, colocated, byAllele, record }) => {
+        if (route === '/region/') allowInRangeAssembly();
         http.route({ match: VEP, respond: () => Response.json([record]) });
         const result = await runToolContract(ensemblPredictVariant, { variant });
 
         expect(result.isError).toBeUndefined();
-        expect(http.calls[0]?.request.url).toContain(route);
+        expect(vepCalls()[0]?.request.url).toContain(route);
         const structured = result.structuredContent as Structured;
         const out = structured.results[0]!;
         expect(out).toMatchObject({ strand, alleleString: record.allele_string });
@@ -833,7 +883,8 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
 
   describe('reverse-strand region input (issue #66)', () => {
     /** Answers each URL in `answers`; any other request is a 400 the tool cannot classify. */
-    const respondFrom = (answers: Map<string, unknown>) =>
+    const respondFrom = (answers: Map<string, unknown>) => {
+      allowInRangeAssembly();
       http.route({
         match: VEP,
         respond: (request) =>
@@ -841,6 +892,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
             ? Response.json(answers.get(request.url))
             : Response.json({ error: `unrouted ${request.url}` }, { status: 400 }),
       });
+    };
 
     const resultsOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
       (result.structuredContent as Structured).results;
@@ -895,7 +947,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       expect(resultsOf(reverse)).toMatchObject([
         { mostSevereConsequence: 'missense_variant', colocatedVariants: [{}, { id: 'rs334' }] },
       ]);
-      expect(http.calls.map((call) => call.request.url)).toEqual([
+      expect(vepCalls().map((call) => call.request.url)).toEqual([
         regionUrl('11:5227002:5227002:1', 'A'),
         regionUrl('11:5227002:5227002:1', 'A'),
       ]);
@@ -964,14 +1016,6 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
         '11 5227002 5227004 TCA/ATT 1',
         'TCA/ATT',
       ],
-      [
-        'slash-separated alleles',
-        '11:5227002:5227002:-1/T/C',
-        '11:5227002:5227002:1',
-        'A/G',
-        '11 5227002 5227002 T/A 1',
-        'T/A',
-      ],
     ])(
       'sends %s as its forward-strand equivalent',
       async (_label, variant, region, allele, echo, alleleString) => {
@@ -989,7 +1033,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
         });
 
         expect(reverse.isError).toBeUndefined();
-        expect(http.calls[0]?.request.url).toBe(regionUrl(region, allele));
+        expect(vepCalls()[0]?.request.url).toBe(regionUrl(region, allele));
         expect(resultsOf(reverse)).toEqual(resultsOf(forward));
         expect(resultsOf(reverse)).toMatchObject([{ alleleString, strand: 1 }]);
         expect((reverse.structuredContent as Structured).notice).toContain(
@@ -1007,11 +1051,12 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       const result = await runToolContract(ensemblPredictVariant, { variant });
 
       expect(result.isError).toBeUndefined();
-      expect(http.calls.map((call) => call.request.url)).toEqual([regionUrl(region, allele)]);
+      expect(vepCalls().map((call) => call.request.url)).toEqual([regionUrl(region, allele)]);
       expect((result.structuredContent as Structured).notice).toBeUndefined();
     });
 
     it('names the forward request when the forward allele matches the reference', async () => {
+      allowInRangeAssembly();
       http.route({
         match: VEP,
         respond: (request) =>
@@ -1041,7 +1086,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
         'Invalid region+allele notation "11:5227002:5227002:-1/A" (sent as 11:5227002:5227002:1/T): request for consequence of [T] matches reference [T]',
       );
       expect(readMarkdownText(contentText(result))).toContain('(sent as 11:5227002:5227002:1/T)');
-      expect(http.calls.map((call) => call.request.url)).toEqual([
+      expect(vepCalls().map((call) => call.request.url)).toEqual([
         regionUrl('11:5227002:5227002:1', 'T'),
       ]);
     });
@@ -1092,11 +1137,12 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
           transcript_consequences: hbbConsequences('A', GLU7VAL),
           colocated_variants: [HGMD, RS334],
         });
+        allowInRangeAssembly();
         http.route({ match: VEP, respond: () => Response.json([record]) });
 
         const result = await runToolContract(ensemblPredictVariant, { variant });
         expect(result.isError).toBeUndefined();
-        expect(http.calls.map((c) => c.request.url)).toEqual([
+        expect(vepCalls().map((c) => c.request.url)).toEqual([
           regionUrl(expectedRegion, expectedAllele),
         ]);
         const structured = result.structuredContent as Structured;
@@ -1111,23 +1157,18 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       ['dash reverse-strand SNV', '11:5227002-5227002:-1/T', '11:5227002:5227002:1', 'A'],
       ['dash reverse-strand insertion', '11:5227003-5227002:-1/T', '11:5227003:5227002:1', 'A'],
       ['dash reverse-strand deletion', '11:5227002-5227004:-1/-', '11:5227002:5227004:1', '-'],
-      [
-        'dash reverse-strand slash-separated alleles',
-        '11:5227002-5227002:-1/T/C',
-        '11:5227002:5227002:1',
-        'A/G',
-      ],
       ['dash reverse-strand SV term', '11:5227000-5228000:-1/DUP', '11:5227000:5228000:1', 'DUP'],
     ])(
       'normalizes %s (%s) to forward strand with notice',
       async (_label, variant, expectedRegion, expectedAllele) => {
+        allowInRangeAssembly();
         http.route({
           match: VEP,
           respond: () => Response.json([hbbRecord({ allele_string: 'T/A', strand: 1 })]),
         });
         const result = await runToolContract(ensemblPredictVariant, { variant });
         expect(result.isError).toBeUndefined();
-        expect(http.calls.map((c) => c.request.url)).toEqual([
+        expect(vepCalls().map((c) => c.request.url)).toEqual([
           regionUrl(expectedRegion, expectedAllele),
         ]);
         const expectedNotice = `Converted the reverse-strand input to the forward strand before calling Ensembl: sent ${expectedRegion}/${expectedAllele} for ${variant}. Response alleles read on the forward strand.`;
@@ -1137,12 +1178,13 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
     );
 
     it('returns empty-result notice on both surfaces for an empty dash-range response', async () => {
+      allowInRangeAssembly();
       http.route({ match: VEP, respond: () => Response.json([]) });
       const result = await runToolContract(ensemblPredictVariant, {
         variant: '11:5227002-5227002/A',
       });
       expect(result.isError).toBeUndefined();
-      expect(http.calls).toHaveLength(1);
+      expect(vepCalls()).toHaveLength(1);
       const structured = result.structuredContent as Structured & { totalCount: number };
       expect(structured.totalCount).toBe(0);
       expect(structured.notice).toContain('No VEP results for "11:5227002-5227002/A"');
@@ -1206,15 +1248,13 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
     it.each([
       'ENST00000380152.8:c.2T>A',
       'ENST00000380152.8:c.100-5A>G',
-      'ENST00000380152.8:c.2T>A/G',
-      'ENST00000380152.8:c.100-5A>G/T',
       '13:g.32316462T>A',
-      '13:g.32316462-32316465del/A',
+      '13:g.32316462-32316465del',
       'ENSP00000333994.3:p.Glu7Val',
-      'ENSP00000333994.3:p.Glu7-Val8del/A',
-      'NR_000001.1:n.10-20del/A',
-      'NC_012920.1:m.10-20del/A',
-      'ENST00000380152.8:r.10-20del/A',
+      'ENSP00000333994.3:p.Glu7-Val8del',
+      'NR_000001.1:n.10-20del',
+      'NC_012920.1:m.10-20del',
+      'ENST00000380152.8:r.10-20del',
       'ENST123:c.junk',
     ])('never captures HGVS notation %s on the region route', async (variant) => {
       http.route({
@@ -1238,6 +1278,848 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       const invalidRecovery = recovery('invalid_notation');
       expect(invalidRecovery).toContain('chr:start-end[:strand]/allele');
       expect(invalidRecovery).toContain('chr:start:end[:strand]/allele');
+    });
+  });
+
+  describe('single alternate allele and slash rejection (issue #80)', () => {
+    it.each([
+      ['colon range two alleles', '11:5227002:5227002/A/G'],
+      ['dash range trailing invalid allele', '11:5227002-5227002/A/ZZ'],
+      ['dash range trailing empty slash', '11:5227002-5227002/A/'],
+      ['dash range double slash', '11:5227002-5227002/A//G'],
+      ['dash range forward REF/ALT', '11:5227002-5227002:1/T/A'],
+      ['dash range reverse slash alleles', '11:5227002-5227002:-1/T/C'],
+      ['colon range reverse slash alleles', '11:5227002:5227002:-1/T/C'],
+      ['HGVS transcript slash', 'ENST00000380152.8:c.2T>A/G'],
+      ['HGVS transcript dash+slash', 'ENST00000380152.8:c.100-5A>G/T'],
+      ['HGVS transcript mosaic double slash', 'ENST00000380152.8:c.[2T>A//2T>C]'],
+      ['HGVS genomic slash', '13:g.32316462T>A/G'],
+      ['HGVS genomic del slash', '13:g.32316462-32316465del/A'],
+      ['HGVS protein del slash', 'ENSP00000333994.3:p.Glu7-Val8del/A'],
+      ['HGVS non-coding slash', 'NR_000001.1:n.10-20del/A'],
+      ['HGVS mitochondrial slash', 'NC_012920.1:m.10-20del/A'],
+      ['HGVS RNA slash', 'ENST00000380152.8:r.10-20del/A'],
+      ['rsID slash', 'rs334/G'],
+      ['bare chr:pos/allele without range', '11:5227002/A'],
+    ])(
+      'rejects %s (%s) locally as invalid_notation with 0 upstream requests',
+      async (_label, variant) => {
+        const result = await runToolContract(ensemblPredictVariant, { variant });
+        expect(result.isError).toBe(true);
+        expect(http.calls).toHaveLength(0);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32007,
+            data: {
+              reason: 'invalid_notation',
+              recovery: { hint: recovery('invalid_notation') },
+            },
+          },
+        });
+        const message = (result.structuredContent as { error: { message: string } }).error.message;
+        expect(message).toContain('one call per alternate allele');
+        expect(message).toContain('REF/ALT');
+        const text = readMarkdownText(contentText(result));
+        expect(text).toContain('one call per alternate allele');
+        expect(text).toContain('REF/ALT');
+      },
+    );
+  });
+
+  describe('mitochondrial alias check on region+allele input (issue #78)', () => {
+    const ASSEMBLY_INFO = /^https:\/\/rest\.ensembl\.org\/info\/assembly\//;
+
+    it.each([
+      ['chrM:100-100/T', 'chrM', 'MT:100-100/T'],
+      ['chrM:100:100/T', 'chrM', 'MT:100:100/T'],
+      ['M:100-100/T', 'M', 'MT:100-100/T'],
+      ['chrM:100-100:-1/A', 'chrM', 'MT:100-100:-1/A'],
+      ['m:100-100/T', 'm', 'MT:100-100/T'],
+    ])(
+      'rejects human %s as invalid_notation naming %s -> %s with 0 VEP requests',
+      async (variant, chr, suggested) => {
+        http.route({
+          match: `https://rest.ensembl.org/info/assembly/homo_sapiens/${chr}?synonyms=1`,
+          respond: () =>
+            Response.json({
+              assembly_name: 'GRCh38',
+              length: 250000,
+              synonyms: [{ dbname: 'INSDC', name: 'HSCHR5_10_CTG1' }],
+            }),
+        });
+        http.route({
+          match: 'https://rest.ensembl.org/info/assembly/homo_sapiens',
+          respond: () => Response.json({ top_level_region: [{ name: '1' }, { name: 'MT' }] }),
+        });
+
+        const result = await runToolContract(ensemblPredictVariant, { variant });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32007,
+            data: {
+              reason: 'invalid_notation',
+              recovery: { hint: recovery('invalid_notation') },
+            },
+          },
+        });
+        const message = (result.structuredContent as { error: { message: string } }).error.message;
+        expect(message).toContain('MT');
+        expect(message).toContain(suggested);
+        expect(readMarkdownText(contentText(result))).toContain(suggested);
+        expect(http.calls.some((c) => VEP.test(c.request.url))).toBe(false);
+      },
+    );
+
+    it.each([
+      [
+        'human CHRM',
+        'homo_sapiens',
+        'CHRM:100-100/T',
+        'CHRM',
+        16569,
+        'GRCh38',
+        [{ dbname: 'UCSC', name: 'chrM' }],
+      ],
+      [
+        'Drosophila chrM',
+        'drosophila_melanogaster',
+        'chrM:100-100/T',
+        'chrM',
+        19524,
+        'BDGP6.46',
+        [
+          { dbname: 'UCSC', name: 'chrM' },
+          { dbname: 'INSDC', name: 'mitochondrion_genome' },
+        ],
+      ],
+      [
+        'Drosophila M',
+        'drosophila_melanogaster',
+        'M:100-100/T',
+        'M',
+        19524,
+        'BDGP6.46',
+        [{ dbname: 'INSDC', name: 'mitochondrion_genome' }],
+      ],
+    ])(
+      'forwards resolving %s to VEP and reuses the seeded region-info cache (0 extra assembly calls)',
+      async (_label, species, variant, chr, length, assemblyName, synonyms) => {
+        http.route({
+          match: `https://rest.ensembl.org/info/assembly/${species}/${chr}?synonyms=1`,
+          respond: () => Response.json({ assembly_name: assemblyName, length, synonyms }),
+        });
+        http.route({
+          match: VEP,
+          respond: () =>
+            Response.json([
+              {
+                input: `${chr} 100 100 G/T 1`,
+                seq_region_name: 'MT',
+                start: 100,
+                end: 100,
+                strand: 1,
+                assembly_name: assemblyName,
+                allele_string: 'G/T',
+                most_severe_consequence: 'upstream_gene_variant',
+                transcript_consequences: [],
+              },
+            ]),
+        });
+
+        const first = await runToolContract(ensemblPredictVariant, { variant, species });
+        expect(first.isError).toBeUndefined();
+        // 1 ?synonyms=1 call (seeds regionInfo cache) + 1 VEP call = 2 total; no separate /info/assembly call.
+        expect(http.calls).toHaveLength(2);
+        expect(http.calls[0]?.request.url).toContain('?synonyms=1');
+        expect(http.calls[1]?.request.url).toContain(`/vep/${species}/region/`);
+
+        // Second call uses both caches: 1 VEP call only.
+        const second = await runToolContract(ensemblPredictVariant, { variant, species });
+        expect(second.isError).toBeUndefined();
+        expect(http.calls).toHaveLength(3);
+      },
+    );
+
+    it('maps an unknown species on chrM/M region+allele to invalid_species with 0 VEP calls', async () => {
+      http.route({
+        match: ASSEMBLY_INFO,
+        respond: () =>
+          Response.json(
+            { error: "Can not find internal name for species 'not_a_species'" },
+            { status: 400 },
+          ),
+      });
+      const result = await runToolContract(ensemblPredictVariant, {
+        variant: 'chrM:100-100/T',
+        species: 'not_a_species',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32007, data: { reason: 'invalid_species' } },
+      });
+      expect(http.calls.some((c) => VEP.test(c.request.url))).toBe(false);
+    });
+
+    it('routes chrM:g.100G>T directly to HGVS with 0 /info/assembly requests', async () => {
+      http.route({
+        match: VEP,
+        respond: () =>
+          Response.json([
+            {
+              input: 'chrM:g.100G>T',
+              seq_region_name: 'MT',
+              start: 100,
+              end: 100,
+              strand: 1,
+              assembly_name: 'GRCh38',
+              allele_string: 'G/T',
+              most_severe_consequence: 'upstream_gene_variant',
+              transcript_consequences: [],
+            },
+          ]),
+      });
+      const result = await runToolContract(ensemblPredictVariant, { variant: 'chrM:g.100G>T' });
+      expect(result.isError).toBeUndefined();
+      expect(http.calls).toHaveLength(1);
+      expect(http.calls[0]?.request.url).toContain('/vep/homo_sapiens/hgvs/');
+    });
+
+    it.each(['MT:100-100/T', 'mt:100-100/T', 'chrMT:100-100/T', '17:100-100/T'])(
+      'makes no ?synonyms=1 request for %s',
+      async (variant) => {
+        http.route({
+          match: ASSEMBLY_INFO,
+          respond: () => Response.json({ length: 16569, assembly_name: 'GRCh38' }),
+        });
+        http.route({
+          match: VEP,
+          respond: () => Response.json([hbbRecord({ strand: 1 })]),
+        });
+        const result = await runToolContract(ensemblPredictVariant, { variant });
+        expect(result.isError).toBeUndefined();
+        expect(http.calls.some((c) => c.request.url.includes('synonyms=1'))).toBe(false);
+      },
+    );
+
+    it('propagates caller cancellation directly during checkMitochondrionAlias with 0 VEP calls', async () => {
+      const ac = new AbortController();
+      let fetchAborted = false;
+      http.route({
+        match: ASSEMBLY_INFO,
+        respond: (request) =>
+          new Promise<Response>((_resolve, reject) => {
+            request.signal.addEventListener(
+              'abort',
+              () => {
+                fetchAborted = true;
+                reject(request.signal.reason);
+              },
+              { once: true },
+            );
+            ac.abort(new DOMException('Cancelled by caller', 'AbortError'));
+          }),
+      });
+
+      const ctx = createMockContext({
+        errors: ensemblPredictVariant.errors,
+        signal: ac.signal,
+      });
+      const input = ensemblPredictVariant.input.parse({ variant: 'chrM:100-100/T' });
+      await expect(ensemblPredictVariant.handler(input, ctx)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      expect(fetchAborted).toBe(true);
+      expect(http.calls.some((c) => VEP.test(c.request.url))).toBe(false);
+    });
+  });
+
+  describe('region+allele bounds check (issue #79)', () => {
+    const ASSEMBLY_INFO = /^https:\/\/rest\.ensembl\.org\/info\/assembly\//;
+
+    it.each([
+      ['17:999999999-999999998/G', '17', 83257441, '83,257,441', 'GRCh38'],
+      ['17:83257442-83257442/G', '17', 83257441, '83,257,441', 'GRCh38'],
+      ['17:999999999-999999999/G', '17', 83257441, '83,257,441', 'GRCh38'],
+      ['chr17:83257442-83257442/G', 'chr17', 83257441, '83,257,441', 'GRCh38'],
+      ['17:83257442-83257442:-1/C', '17', 83257441, '83,257,441', 'GRCh38'],
+      ['MT:16570-16570/T', 'MT', 16569, '16,569', 'GRCh38'],
+    ])(
+      'rejects out-of-bounds %s as not_found with 0 VEP calls',
+      async (variant, chr, length, formattedLength, assemblyName) => {
+        http.route({
+          match: `https://rest.ensembl.org/info/assembly/homo_sapiens/${chr}`,
+          respond: () => Response.json({ length, assembly_name: assemblyName }),
+        });
+
+        const result = await runToolContract(ensemblPredictVariant, { variant });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32001,
+            data: { reason: 'not_found', recovery: { hint: recovery('not_found') } },
+          },
+        });
+        const message = (result.structuredContent as { error: { message: string } }).error.message;
+        expect(message).toContain(chr);
+        expect(message).toContain(formattedLength);
+        expect(message).toContain(assemblyName);
+        const text = readMarkdownText(contentText(result));
+        expect(text).toContain(formattedLength);
+        expect(text).toContain(assemblyName);
+        expect(http.calls).toHaveLength(1);
+        expect(http.calls.some((c) => VEP.test(c.request.url))).toBe(false);
+      },
+    );
+
+    it('omits assembly text cleanly in out-of-bounds error when assembly_name is absent', async () => {
+      http.route({
+        match: 'https://rest.ensembl.org/info/assembly/homo_sapiens/MT',
+        respond: () => Response.json({ length: 16569 }),
+      });
+      const result = await runToolContract(ensemblPredictVariant, { variant: 'MT:16570-16570/T' });
+      expect(result.isError).toBe(true);
+      const message = (result.structuredContent as { error: { message: string } }).error.message;
+      expect(message).toBe('Variant position MT:16570 is beyond the end of MT (length 16,569 bp).');
+      expect(http.calls.some((c) => VEP.test(c.request.url))).toBe(false);
+    });
+
+    it('emits a bound notice when a variant starts in range and ends past the chromosome end, composed with strand and cap notices', async () => {
+      http.route({
+        match: 'https://rest.ensembl.org/info/assembly/homo_sapiens/MT',
+        respond: () => Response.json({ length: 16569, assembly_name: 'GRCh38' }),
+      });
+      http.route({
+        match: VEP,
+        respond: () =>
+          Response.json([
+            {
+              input: 'MT 16560 16580 CATCACGATGNNNNNNNNNNN/- 1',
+              seq_region_name: 'MT',
+              start: 16560,
+              end: 16580,
+              strand: 1,
+              assembly_name: 'GRCh38',
+              allele_string: 'CATCACGATGNNNNNNNNNNN/-',
+              most_severe_consequence: 'upstream_gene_variant',
+              transcript_consequences: [
+                {
+                  transcript_id: 'ENST00000361381',
+                  gene_id: 'ENSG00000198886',
+                  gene_symbol: 'MT-ND4',
+                  consequence_terms: ['downstream_gene_variant'],
+                  impact: 'MODIFIER',
+                  variant_allele: '-',
+                },
+                {
+                  transcript_id: 'ENST00000361567',
+                  gene_id: 'ENSG00000198786',
+                  gene_symbol: 'MT-ND5',
+                  consequence_terms: ['downstream_gene_variant'],
+                  impact: 'MODIFIER',
+                  variant_allele: '-',
+                },
+              ],
+            },
+          ]),
+      });
+
+      const result = await runToolContract(ensemblPredictVariant, {
+        variant: 'MT:16560-16580:-1/-',
+        max_transcript_consequences: 1,
+      });
+      expect(result.isError).toBeUndefined();
+      const notice = (result.structuredContent as Structured).notice ?? '';
+      expect(notice).toContain('Converted the reverse-strand input');
+      expect(notice).toContain('MT:16560-16580');
+      expect(notice).toContain('16,569');
+      expect(notice).toContain('GRCh38');
+      expect(notice).toContain('Showing 1 of 2 transcript consequences');
+      // Strand notice first, then bound notice, then cap notice.
+      expect(notice.indexOf('Converted the reverse-strand')).toBeLessThan(
+        notice.indexOf('MT:16560-16580'),
+      );
+      expect(notice.indexOf('MT:16560-16580')).toBeLessThan(notice.indexOf('Showing 1 of 2'));
+      expect(readMarkdownText(contentText(result))).toContain(notice);
+    });
+
+    it('forwards a terminal insertion directly after the last base (17:83257442-83257441/G) with no bound notice', async () => {
+      http.route({
+        match: 'https://rest.ensembl.org/info/assembly/homo_sapiens/17',
+        respond: () => Response.json({ length: 83257441, assembly_name: 'GRCh38' }),
+      });
+      http.route({
+        match: VEP,
+        respond: () =>
+          Response.json([
+            {
+              input: '17 83257442 83257441 -/G 1',
+              seq_region_name: '17',
+              start: 83257442,
+              end: 83257441,
+              strand: 1,
+              assembly_name: 'GRCh38',
+              allele_string: '-/G',
+              most_severe_consequence: 'intergenic_variant',
+            },
+          ]),
+      });
+
+      const result = await runToolContract(ensemblPredictVariant, {
+        variant: '17:83257442-83257441/G',
+      });
+      expect(result.isError).toBeUndefined();
+      expect((result.structuredContent as Structured).notice).toBeUndefined();
+      expect(http.calls.some((c) => VEP.test(c.request.url))).toBe(true);
+    });
+
+    it('forwards an in-range N-reference position with no bound notice', async () => {
+      http.route({
+        match: 'https://rest.ensembl.org/info/assembly/homo_sapiens/17',
+        respond: () => Response.json({ length: 83257441, assembly_name: 'GRCh38' }),
+      });
+      http.route({
+        match: VEP,
+        respond: () =>
+          Response.json([
+            {
+              input: '17 100 100 N/G 1',
+              seq_region_name: '17',
+              start: 100,
+              end: 100,
+              strand: 1,
+              assembly_name: 'GRCh38',
+              allele_string: 'N/G',
+              most_severe_consequence: 'intergenic_variant',
+            },
+          ]),
+      });
+
+      const result = await runToolContract(ensemblPredictVariant, { variant: '17:100-100/G' });
+      expect(result.isError).toBeUndefined();
+      expect((result.structuredContent as Structured).notice).toBeUndefined();
+    });
+
+    it('degrades cleanly when /info/assembly fails and never caches the failure', async () => {
+      let assemblyCalls = 0;
+      http.route({
+        match: ASSEMBLY_INFO,
+        respond: () => {
+          assemblyCalls++;
+          return assemblyCalls === 1
+            ? Response.json({ error: 'service down' }, { status: 503 })
+            : Response.json({ length: 83257441, assembly_name: 'GRCh38' });
+        },
+      });
+      http.route({
+        match: VEP,
+        respond: () => Response.json([hbbRecord({ seq_region_name: '17', strand: 1 })]),
+      });
+
+      const first = await runToolContract(ensemblPredictVariant, { variant: '17:100-100/G' });
+      expect(first.isError).toBeUndefined();
+      expect((first.structuredContent as Structured).notice).toBeUndefined();
+      expect(assemblyCalls).toBe(1);
+
+      // Failure was not cached: a second call retries /info/assembly and then caches the success.
+      const second = await runToolContract(ensemblPredictVariant, { variant: '17:100-100/G' });
+      expect(second.isError).toBeUndefined();
+      expect(assemblyCalls).toBe(2);
+
+      // Third call hits the cached region info (0 extra assembly requests).
+      const third = await runToolContract(ensemblPredictVariant, { variant: '17:200-200/G' });
+      expect(third.isError).toBeUndefined();
+      expect(assemblyCalls).toBe(2);
+    });
+
+    it('propagates caller cancellation directly during getRegionInfo with 0 VEP calls', async () => {
+      const ac = new AbortController();
+      let fetchAborted = false;
+      http.route({
+        match: ASSEMBLY_INFO,
+        respond: (request) =>
+          new Promise<Response>((_resolve, reject) => {
+            request.signal.addEventListener(
+              'abort',
+              () => {
+                fetchAborted = true;
+                reject(request.signal.reason);
+              },
+              { once: true },
+            );
+            ac.abort(new DOMException('Cancelled by caller', 'AbortError'));
+          }),
+      });
+
+      const ctx = createMockContext({
+        errors: ensemblPredictVariant.errors,
+        signal: ac.signal,
+      });
+      const input = ensemblPredictVariant.input.parse({ variant: '17:100-100/G' });
+      await expect(ensemblPredictVariant.handler(input, ctx)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      expect(fetchAborted).toBe(true);
+      expect(http.calls.some((c) => VEP.test(c.request.url))).toBe(false);
+    });
+  });
+
+  describe('stale HGVS transcript and protein version notice (issue #81)', () => {
+    const brca2VepPayload = (inputEcho: string) => [
+      {
+        input: inputEcho,
+        seq_region_name: '13',
+        start: 32316462,
+        end: 32316462,
+        strand: 1,
+        assembly_name: 'GRCh38',
+        allele_string: 'T/A',
+        most_severe_consequence: 'start_lost',
+        transcript_consequences: [
+          {
+            transcript_id: 'ENST00000345108',
+            gene_id: 'ENSG00000189167',
+            gene_symbol: 'ZAR1L',
+            consequence_terms: ['upstream_gene_variant'],
+            impact: 'MODIFIER',
+            variant_allele: 'A',
+          },
+          {
+            transcript_id: 'ENST00000380152',
+            gene_id: 'ENSG00000139618',
+            gene_symbol: 'BRCA2',
+            consequence_terms: ['start_lost'],
+            impact: 'HIGH',
+            variant_allele: 'A',
+            canonical: 1,
+            hgvsc: 'ENST00000380152.8:c.2T>A',
+            hgvsp: 'ENSP00000369497.3:p.Met1?',
+          },
+          {
+            transcript_id: 'ENST00000470094',
+            gene_id: 'ENSG00000139618',
+            gene_symbol: 'BRCA2',
+            consequence_terms: ['start_lost'],
+            impact: 'HIGH',
+            variant_allele: 'A',
+            hgvsc: 'ENST00000470094.2:c.2T>A',
+            hgvsp: 'ENSP00000434898.2:p.Met1?',
+          },
+          {
+            transcript_id: 'ENST00000700199',
+            gene_id: 'ENSG00000139618',
+            gene_symbol: 'BRCA2',
+            consequence_terms: ['non_coding_transcript_exon_variant'],
+            impact: 'MODIFIER',
+            variant_allele: 'A',
+            hgvsc: 'ENST00000700199.1:n.126T>A',
+          },
+        ],
+      },
+    ];
+
+    it.each([
+      [
+        'protein HGVS stale version',
+        'ENSP00000369497.2:p.Met1Lys',
+        'ENSP00000369497.2',
+        'ENSP00000369497.3',
+      ],
+      [
+        'transcript HGVS older version',
+        'ENST00000380152.7:c.2T>A',
+        'ENST00000380152.7',
+        'ENST00000380152.8',
+      ],
+      [
+        'transcript HGVS future version',
+        'ENST00000380152.99:c.2T>A',
+        'ENST00000380152.99',
+        'ENST00000380152.8',
+      ],
+      [
+        'lowercase transcript HGVS',
+        'enst00000380152.7:c.2T>A',
+        'enst00000380152.7',
+        'ENST00000380152.8',
+      ],
+      [
+        'non-coding transcript (:n.)',
+        'ENST00000700199.2:n.126T>A',
+        'ENST00000700199.2',
+        'ENST00000700199.1',
+      ],
+    ])(
+      'emits a version discrepancy notice for %s on both output surfaces with 1 upstream request',
+      async (_label, variant, submittedVer, returnedVer) => {
+        http.route({ match: VEP, respond: () => Response.json(brca2VepPayload(variant)) });
+
+        const result = await runToolContract(ensemblPredictVariant, { variant });
+        expect(result.isError).toBeUndefined();
+        expect(http.calls).toHaveLength(1);
+        const notice = (result.structuredContent as Structured).notice ?? '';
+        expect(notice).toContain(submittedVer);
+        expect(notice).toContain(returnedVer);
+        expect(notice).toContain('returned version');
+        expect(readMarkdownText(contentText(result))).toContain(notice);
+      },
+    );
+
+    it('detects version discrepancy even when max_transcript_consequences=1 excludes the matching row, placing it before cap guidance', async () => {
+      const variant = 'ENST00000380152.7:c.2T>A';
+      http.route({ match: VEP, respond: () => Response.json(brca2VepPayload(variant)) });
+
+      const result = await runToolContract(ensemblPredictVariant, {
+        variant,
+        max_transcript_consequences: 1,
+      });
+      expect(result.isError).toBeUndefined();
+      const structured = result.structuredContent as Structured;
+      // Returned page holds only tc[0] (ENST00000345108); tc[1] (ENST00000380152) was capped out.
+      expect(structured.results[0]!.transcriptConsequences).toHaveLength(1);
+      expect(structured.results[0]!.transcriptConsequences[0]!.transcriptId).toBe(
+        'ENST00000345108',
+      );
+      const notice = structured.notice ?? '';
+      expect(notice).toContain('ENST00000380152.7');
+      expect(notice).toContain('ENST00000380152.8');
+      expect(notice).toContain('Showing 1 of 4 transcript consequences');
+      expect(notice.indexOf('ENST00000380152.7')).toBeLessThan(notice.indexOf('Showing 1 of 4'));
+      expect(readMarkdownText(contentText(result))).toContain(notice);
+    });
+
+    it('deduplicates the version notice across multi-record VEP responses and covers non-human Ensembl IDs', async () => {
+      const variant = 'ENSMUST00000000001.1:c.10A>G';
+      const rec = {
+        input: variant,
+        seq_region_name: '3',
+        start: 108107280,
+        end: 108107280,
+        strand: 1,
+        allele_string: 'A/G',
+        most_severe_consequence: 'missense_variant',
+        transcript_consequences: [
+          {
+            transcript_id: 'ENSMUST00000000001',
+            consequence_terms: ['missense_variant'],
+            hgvsc: 'ENSMUST00000000001.2:c.10A>G',
+          },
+          {
+            transcript_id: 'ENSMUST00000000001',
+            consequence_terms: ['missense_variant'],
+            hgvsc: 'ENSMUST00000000001.2:c.10A>G',
+          },
+        ],
+      };
+      http.route({ match: VEP, respond: () => Response.json([rec, rec]) });
+
+      const result = await runToolContract(ensemblPredictVariant, {
+        variant,
+        species: 'mus_musculus',
+      });
+      const notice = (result.structuredContent as Structured).notice ?? '';
+      expect(notice).toContain('ENSMUST00000000001.1');
+      expect(notice).toContain('ENSMUST00000000001.2');
+      // Emitted once, not repeated per record or per consequence.
+      expect(notice.split('ENSMUST00000000001.1').length - 1).toBe(1);
+    });
+
+    it('places the version notice after strand notices and before cap notices', async () => {
+      const variant = 'ENST00000335295.3:c.20A>T';
+      http.route({
+        match: VEP,
+        respond: () =>
+          Response.json([
+            hbbRecord({
+              input: variant,
+              allele_string: 'A/T',
+              strand: -1,
+              most_severe_consequence: 'missense_variant',
+              transcript_consequences: hbbConsequences('T', GLU7VAL),
+              colocated_variants: [HGMD, RS334],
+            }),
+          ]),
+      });
+
+      const result = await runToolContract(ensemblPredictVariant, {
+        variant,
+        max_transcript_consequences: 1,
+      });
+      const notice = (result.structuredContent as Structured).notice ?? '';
+      const iStrand = notice.indexOf('Strands differ:');
+      const iVersion = notice.indexOf('ENST00000335295.3');
+      const iCap = notice.indexOf('Showing 1 of 2');
+      expect(iStrand).toBeGreaterThanOrEqual(0);
+      expect(iVersion).toBeGreaterThan(iStrand);
+      expect(iCap).toBeGreaterThan(iVersion);
+    });
+
+    it.each([
+      ['matching version', 'ENST00000380152.8:c.2T>A'],
+      ['unversioned transcript', 'ENST00000380152:c.2T>A'],
+      ['non-Ensembl transcript', 'NM_000059.3:c.2T>A'],
+      ['Ensembl gene ID', 'ENSG00000139618.1:g.10A>T'],
+      ['queried transcript has no hgvsc (other isoform differs)', 'ENST00000345108.1:c.-4508T>A'],
+    ])('emits no version notice for %s (%s)', async (_label, variant) => {
+      http.route({ match: VEP, respond: () => Response.json(brca2VepPayload(variant)) });
+
+      const result = await runToolContract(ensemblPredictVariant, { variant });
+      expect(result.isError).toBeUndefined();
+      expect((result.structuredContent as Structured).notice).toBeUndefined();
+    });
+  });
+
+  describe('accurate cap-notice recovery composition (issue #86)', () => {
+    const rawHighCardinality = [
+      {
+        input: 'rs334',
+        seq_region_name: '11',
+        start: 5227002,
+        end: 5227002,
+        strand: 1,
+        assembly_name: 'GRCh38',
+        allele_string: 'T/A/C/G',
+        most_severe_consequence: 'missense_variant',
+        transcript_consequences: Array.from({ length: 66 }, (_, i) => ({
+          transcript_id: `ENST00000${300000 + i}`,
+          gene_id: 'ENSG00000244734',
+          gene_symbol: 'HBB',
+          consequence_terms: ['missense_variant'],
+          impact: 'MODERATE',
+        })),
+        colocated_variants: [
+          { id: 'CD830010', allele_string: 'HGMD_MUTATION', strand: 1 },
+          {
+            id: 'rs334',
+            allele_string: 'T/A/C/G',
+            strand: 1,
+            pubmed: Array.from({ length: 119 }, (_, i) => 1000 + i),
+          },
+        ],
+      },
+    ];
+
+    it('requires both overrides with "and" when both consequences and PubMed IDs are capped', async () => {
+      http.route({ match: VEP, respond: () => Response.json(rawHighCardinality) });
+      const result = await runToolContract(ensemblPredictVariant, { variant: 'rs334' });
+      const notice = (result.structuredContent as Structured).notice ?? '';
+      expect(notice).toContain('Showing 10 of 66 transcript consequences');
+      expect(notice).toContain('capped PubMed IDs to 10 per colocated variant');
+      expect(notice).toContain('max_transcript_consequences');
+      expect(notice).toContain('max_pubmed_ids_per_variant');
+      expect(notice).toContain('include_all_colocated_pubmed');
+      expect(notice).toMatch(/max_transcript_consequences.*and.*max_pubmed_ids_per_variant/);
+      expect(readMarkdownText(contentText(result))).toContain(notice);
+    });
+
+    it.each([
+      ['include_all_colocated_pubmed=true', { include_all_colocated_pubmed: true }],
+      ['max_pubmed_ids_per_variant=0', { max_pubmed_ids_per_variant: 0 }],
+      ['max_pubmed_ids_per_variant=119', { max_pubmed_ids_per_variant: 119 }],
+    ])(
+      'recommends only max_transcript_consequences when PubMed is uncapped via %s',
+      async (_label, overrides) => {
+        http.route({ match: VEP, respond: () => Response.json(rawHighCardinality) });
+        const result = await runToolContract(ensemblPredictVariant, {
+          variant: 'rs334',
+          ...overrides,
+        });
+        const notice = (result.structuredContent as Structured).notice ?? '';
+        expect(notice).toContain('Showing 10 of 66 transcript consequences');
+        expect(notice).toContain('max_transcript_consequences');
+        expect(notice).not.toContain('max_pubmed_ids_per_variant');
+        expect(notice).not.toContain('include_all_colocated_pubmed');
+        expect(notice).not.toContain('PubMed');
+        expect(readMarkdownText(contentText(result))).toContain(notice);
+      },
+    );
+
+    it.each([
+      ['max_transcript_consequences=0', { max_transcript_consequences: 0 }],
+      ['max_transcript_consequences=66', { max_transcript_consequences: 66 }],
+    ])(
+      'recommends only PubMed overrides when consequences are uncapped via %s',
+      async (_label, overrides) => {
+        http.route({ match: VEP, respond: () => Response.json(rawHighCardinality) });
+        const result = await runToolContract(ensemblPredictVariant, {
+          variant: 'rs334',
+          ...overrides,
+        });
+        const notice = (result.structuredContent as Structured).notice ?? '';
+        expect(notice).toContain('Capped PubMed IDs to 10 per colocated variant');
+        expect(notice).toContain('max_pubmed_ids_per_variant');
+        expect(notice).toContain('include_all_colocated_pubmed');
+        expect(notice).not.toContain('max_transcript_consequences');
+        expect(readMarkdownText(contentText(result))).toContain(notice);
+      },
+    );
+
+    it.each([
+      [
+        'max_transcript_consequences=0 + max_pubmed_ids_per_variant=0',
+        { max_transcript_consequences: 0, max_pubmed_ids_per_variant: 0 },
+      ],
+      [
+        'max_transcript_consequences=0 + include_all_colocated_pubmed=true',
+        { max_transcript_consequences: 0, include_all_colocated_pubmed: true },
+      ],
+    ])(
+      'returns every consequence and PubMed ID with no cap notice under %s',
+      async (_label, overrides) => {
+        http.route({ match: VEP, respond: () => Response.json(rawHighCardinality) });
+        const result = await runToolContract(ensemblPredictVariant, {
+          variant: 'rs334',
+          ...overrides,
+        });
+        const structured = result.structuredContent as Structured;
+        expect(structured.results[0]!.transcriptConsequences).toHaveLength(66);
+        expect(structured.results[0]!.colocatedVariants[1]!.pubmed).toHaveLength(119);
+        expect(structured.notice).toBeUndefined();
+      },
+    );
+
+    it('composes cap guidance accurately across multi-record VEP responses', async () => {
+      const multiRecord = [
+        {
+          input: 'rs334',
+          seq_region_name: '11',
+          start: 5227002,
+          end: 5227002,
+          strand: 1,
+          transcript_consequences: Array.from({ length: 12 }, (_, i) => ({
+            transcript_id: `ENST00000${100000 + i}`,
+            consequence_terms: ['missense_variant'],
+          })),
+          colocated_variants: [{ id: 'rs1', pubmed: [1, 2] }],
+        },
+        {
+          input: 'rs334',
+          seq_region_name: '11',
+          start: 5227003,
+          end: 5227003,
+          strand: 1,
+          transcript_consequences: [
+            { transcript_id: 'ENST00000900000', consequence_terms: ['intron_variant'] },
+          ],
+          colocated_variants: [
+            { id: 'rs2', pubmed: Array.from({ length: 15 }, (_, i) => 2000 + i) },
+          ],
+        },
+      ];
+      http.route({ match: VEP, respond: () => Response.json(multiRecord) });
+
+      const both = await runToolContract(ensemblPredictVariant, { variant: 'rs334' });
+      const bothNotice = (both.structuredContent as Structured).notice ?? '';
+      expect(bothNotice).toContain('Showing 11 of 13 transcript consequences');
+      expect(bothNotice).toMatch(/max_transcript_consequences.*and.*max_pubmed_ids_per_variant/);
+
+      const pubmedOnly = await runToolContract(ensemblPredictVariant, {
+        variant: 'rs334',
+        max_transcript_consequences: 0,
+      });
+      const pubmedNotice = (pubmedOnly.structuredContent as Structured).notice ?? '';
+      expect(pubmedNotice).toContain('max_pubmed_ids_per_variant');
+      expect(pubmedNotice).not.toContain('max_transcript_consequences');
     });
   });
 });
@@ -1290,7 +2172,7 @@ describe('ensemblPredictVariant notice composition (issues #61, #66)', () => {
     );
     const { notice, truncated, shown, cap } = enrichmentOf(ctx);
     expect(notice).toBe(
-      `Strands differ: ${MISMATCH}. Reverse-complement one side before matching variantAllele or alleleString against a colocated alleleString or clinicalSignificanceByAllele key. Showing 1 of 2 transcript consequences. Raise max_transcript_consequences (0 returns all) or set include_all_colocated_pubmed=true for the full detail.`,
+      `Strands differ: ${MISMATCH}. Reverse-complement one side before matching variantAllele or alleleString against a colocated alleleString or clinicalSignificanceByAllele key. Showing 1 of 2 transcript consequences. Set max_transcript_consequences to 0 to return all transcript consequences.`,
     );
     expect({ truncated, shown, cap }).toEqual({ truncated: true, shown: 1, cap: 1 });
   });
@@ -1331,7 +2213,7 @@ describe('ensemblPredictVariant notice composition (issues #61, #66)', () => {
     );
     const { notice, truncated } = enrichmentOf(ctx);
     expect(notice).toBe(
-      `${NORMALIZED} Response alleles read on the forward strand. Strands differ: ${MISMATCH}. Reverse-complement one side before matching variantAllele or alleleString against a colocated alleleString or clinicalSignificanceByAllele key. Showing 1 of 2 transcript consequences; capped PubMed IDs to 2 per colocated variant. Raise max_transcript_consequences (0 returns all) or set include_all_colocated_pubmed=true for the full detail.`,
+      `${NORMALIZED} Response alleles read on the forward strand. Strands differ: ${MISMATCH}. Reverse-complement one side before matching variantAllele or alleleString against a colocated alleleString or clinicalSignificanceByAllele key. Showing 1 of 2 transcript consequences; capped PubMed IDs to 2 per colocated variant. Set both max_transcript_consequences to 0 and max_pubmed_ids_per_variant to 0 (or include_all_colocated_pubmed to true) to return the full detail.`,
     );
     expect(truncated).toBe(true);
   });
@@ -1492,7 +2374,27 @@ describe('ensemblPredictVariant region parser timing (issue #71)', () => {
     [
       'long slash run in allele',
       (n: number) => `11:5227002-5227002:-1/${'A/'.repeat(n / 2)}`,
+      true,
+    ],
+    [
+      'long ENS T run before version dot in HGVS',
+      (n: number) => `ENS${'T'.repeat(n)}.1:c.1A>T`,
       false,
+    ],
+    [
+      'long version digit run in HGVS',
+      (n: number) => `ENST00000380152.${'1'.repeat(n)}:c.1A>T`,
+      false,
+    ],
+    [
+      'line-break suffix before slash in non-region',
+      (n: number) => `${'§1 x'.repeat(n / 4)}\ny/G`,
+      true,
+    ],
+    [
+      'repeated CRLF before slash in non-region',
+      (n: number) => `${'  \r\n'.repeat(n / 4)}/G`,
+      true,
     ],
     ['line-break suffix in range', (n: number) => `11:${'§1 x'.repeat(n / 4)}\ny-2:1/A`, true],
     [
