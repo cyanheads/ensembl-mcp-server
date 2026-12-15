@@ -12,14 +12,14 @@ import type { SequenceRecord } from '@/services/ensembl/types.js';
 const mockGetSequenceById = vi.fn();
 const mockGetSequenceByRegion = vi.fn();
 const mockGetRegionInfo = vi.fn();
-const mockLookupGeneById = vi.fn();
+const mockLookupSpeciesById = vi.fn();
 
 vi.mock('@/services/ensembl/ensembl-service.js', () => ({
   getEnsemblService: () => ({
     getSequenceById: mockGetSequenceById,
     getSequenceByRegion: mockGetSequenceByRegion,
     getRegionInfo: mockGetRegionInfo,
-    lookupGeneById: mockLookupGeneById,
+    lookupSpeciesById: mockLookupSpeciesById,
   }),
 }));
 
@@ -800,7 +800,7 @@ describe('ensemblGetSequence resolved version (issue #87)', () => {
     mockGetSequenceById.mockReset();
     mockGetSequenceByRegion.mockReset();
     mockGetRegionInfo.mockReset();
-    mockLookupGeneById.mockReset();
+    mockLookupSpeciesById.mockReset();
   });
 
   it('surfaces numeric version on both structuredContent and format() when present', async () => {
@@ -868,7 +868,7 @@ describe('ensemblGetSequence clipped intervals, padding, and zero-end guard (iss
     mockGetSequenceById.mockReset();
     mockGetSequenceByRegion.mockReset();
     mockGetRegionInfo.mockReset();
-    mockLookupGeneById.mockReset();
+    mockLookupSpeciesById.mockReset();
   });
 
   it.each(['MT:0-0', 'MT:00-00', 'MT:0..0', 'homo_sapiens:MT:0-0'])(

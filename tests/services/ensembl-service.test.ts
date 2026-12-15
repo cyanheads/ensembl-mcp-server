@@ -1181,6 +1181,12 @@ describe('EnsemblService', () => {
         (id: string) => `https://rest.ensembl.org/lookup/id/${id}`,
       ],
       [
+        'lookupSpeciesById',
+        (id: string) => getEnsemblService().lookupSpeciesById(id, createMockContext()),
+        { id: 'ENSE00001439224', object_type: 'Exon', species: 'homo_sapiens' },
+        (id: string) => `https://rest.ensembl.org/lookup/id/${id}`,
+      ],
+      [
         'getSequenceById',
         (id: string) => getEnsemblService().getSequenceById(id, 'cdna', 0, 0, createMockContext()),
         { id: 'ENST00000380152', seq: 'ACGT', molecule: 'dna' },
@@ -2814,7 +2820,7 @@ describe('EnsemblService', () => {
     });
   });
 
-  describe('integer version/release guards (verify fix round)', () => {
+  describe('integer version/release guards (issue #87)', () => {
     it('omits non-integer float version and release values instead of forwarding floats to int schemas', async () => {
       mockFetch
         .mockResolvedValueOnce(
@@ -2823,6 +2829,14 @@ describe('EnsemblService', () => {
             object_type: 'Gene',
             version: 21.5,
             Transcript: [{ id: 'ENST00000269305', version: 9.25 }],
+          }),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            id: 'ENST00000380152',
+            object_type: 'Transcript',
+            Parent: 'ENSG00000139618',
+            version: 8.25,
           }),
         )
         .mockResolvedValueOnce(
@@ -2855,6 +2869,11 @@ describe('EnsemblService', () => {
       if (lookup.kind === 'gene') {
         expect(lookup.gene).not.toHaveProperty('version');
         expect(lookup.gene.transcripts?.[0]).not.toHaveProperty('version');
+      }
+      const transcript = await service.lookupTranscript('ENST00000380152', ctx);
+      expect(transcript.kind).toBe('transcript');
+      if (transcript.kind === 'transcript') {
+        expect(transcript.transcript).not.toHaveProperty('version');
       }
       const seq = await service.getSequenceById('ENST00000380152', 'cdna', 0, 0, ctx);
       expect(seq).not.toHaveProperty('version');
