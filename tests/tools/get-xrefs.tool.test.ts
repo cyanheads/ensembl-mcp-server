@@ -4,6 +4,7 @@
  */
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
   createInMemoryStorage,
@@ -1126,4 +1127,196 @@ describe('ensemblGetXrefs with ENSEMBL_CLAMP_LIMITS=false (issue #68)', () => {
     expect(mockCounterAdd).toHaveBeenCalledTimes(1);
     expect(mockCounterAdd).toHaveBeenCalledWith(1, { 'mcp.tool.name': 'ensembl_get_xrefs' });
   });
+});
+
+describe('ensemblGetXrefs wildcard dbname rejection (issue #83)', () => {
+  /** Captured live Ensembl REST /xrefs/id/ENSG00000141510 payloads for positive controls. */
+  const capturedHgnc = [
+    {
+      dbname: 'HGNC',
+      version: '0',
+      synonyms: ['LFS1', 'P53'],
+      display_id: 'TP53',
+      description: 'tumor protein p53',
+      info_text: 'Generated via ensembl_manual',
+      primary_id: 'HGNC:11998',
+      info_type: 'DIRECT',
+      db_display_name: 'HGNC Symbol',
+    },
+  ];
+  const capturedUniprotGn = [
+    {
+      dbname: 'Uniprot_gn',
+      db_display_name: 'UniProtKB Gene Name',
+      display_id: 'TP53',
+      version: '0',
+      info_text: '',
+      synonyms: [],
+      description: 'tumor protein p53',
+      primary_id: 'P04637',
+      info_type: 'DEPENDENT',
+    },
+  ];
+  const capturedSwissprot = [
+    {
+      description: 'Cellular tumor antigen p53 ',
+      primary_id: 'P04637',
+      display_id: 'P04637.312',
+      db_display_name: 'UniProtKB/Swiss-Prot',
+      dbname: 'Uniprot/SWISSPROT',
+      version: '312',
+      synonyms: [],
+      info_text: 'Generated via direct',
+      info_type: 'DIRECT',
+    },
+  ];
+
+  async function withRealService(
+    respond: (request: Request) => Response,
+    run: (http: FetchMockHarness) => Promise<void>,
+  ) {
+    const http = createFetchMock([
+      { match: /^https:\/\/rest\.ensembl\.org\/xrefs\/id\//, respond },
+    ]);
+    http.install();
+    upstream.real = true;
+    initEnsemblService({} as AppConfig, createInMemoryStorage());
+    try {
+      await run(http);
+    } finally {
+      upstream.real = false;
+      http.restore();
+    }
+  }
+
+  it('characterizes the tools/list dbname schema as an unconstrained optional string', () => {
+    const schema = ensemblGetXrefs.input['~standard'].jsonSchema.input({
+      target: 'draft-2020-12',
+    }) as { properties: Record<string, Record<string, unknown>>; required?: string[] };
+    expect(schema.properties.dbname).toMatchObject({ type: 'string' });
+    expect(schema.properties.dbname).not.toHaveProperty('pattern');
+    expect(schema.properties.dbname).not.toHaveProperty('minLength');
+    expect(schema.required ?? []).not.toContain('dbname');
+  });
+
+  it('describes dbname as one specific external database without % wildcards', () => {
+    expect(ensemblGetXrefs.input.shape.dbname.description).toContain('%');
+  });
+
+  it.each([
+    ['%', false],
+    [' % ', false],
+    ['%gene%', false],
+    ['RefSeq%', false],
+    ['RefSeq%', true],
+  ])(
+    'rejects wildcard dbname %j (all_levels=%s) as invalid_dbname before any upstream request',
+    async (dbname, all_levels) => {
+      await withRealService(
+        () => Response.json(capturedHgnc),
+        async (http) => {
+          const result = await runToolContract(ensemblGetXrefs, {
+            id: 'ENSG00000141510',
+            dbname,
+            all_levels,
+          });
+          expect(http.calls).toHaveLength(0);
+          expect(result.isError).toBe(true);
+          const declared = ensemblGetXrefs.errors?.find((e) => e.reason === 'invalid_dbname');
+          expect(declared).toBeDefined();
+          expect(declared!.code).toBe(JsonRpcErrorCode.ValidationError);
+          expect(declared!.recovery).toContain('dbname');
+          expect(declared!.recovery).toContain('HGNC');
+          expect(declared!.recovery).toMatch(/omit dbname/i);
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.ValidationError,
+              data: {
+                reason: 'invalid_dbname',
+                recovery: { hint: declared!.recovery },
+              },
+            },
+          });
+          const text = contentText(result);
+          expect(text).toContain(`Recovery: ${declared!.recovery}`);
+          expect(text).toContain('(reason invalid_dbname)');
+        },
+      );
+    },
+  );
+
+  it('rejects a wildcard passed via the dbName case-style alias before any upstream request', async () => {
+    await withRealService(
+      () => Response.json(capturedHgnc),
+      async (http) => {
+        const result = await runToolContract(ensemblGetXrefs, {
+          id: 'ENSG00000141510',
+          dbName: '%gene%',
+        } as never);
+        expect(http.calls).toHaveLength(0);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'invalid_dbname' },
+          },
+        });
+      },
+    );
+  });
+
+  it.each([
+    ['Uniprot_gn', false, capturedUniprotGn, 'P04637'],
+    ['Uniprot/SWISSPROT', true, capturedSwissprot, 'P04637'],
+    ['hgnc', false, capturedHgnc, 'HGNC:11998'],
+    ['Broad Institute', false, [], undefined],
+  ])(
+    'passes non-wildcard dbname %j (all_levels=%s) through unchanged',
+    async (dbname, all_levels, payload, expectedPrimaryId) => {
+      await withRealService(
+        () => Response.json(payload),
+        async (http) => {
+          const result = await runToolContract(ensemblGetXrefs, {
+            id: 'ENSG00000141510',
+            dbname,
+            all_levels,
+          });
+          expect(result.isError).toBeUndefined();
+          expect(http.calls).toHaveLength(1);
+          const url = new URL(http.calls[0]!.request.url);
+          expect(url.searchParams.get('external_db')).toBe(dbname);
+          expect(url.searchParams.get('all_levels')).toBe(all_levels ? '1' : null);
+          const structured = result.structuredContent as XrefPageSc;
+          expect(structured.totalCount).toBe(payload.length);
+          if (expectedPrimaryId) {
+            expect(structured.xrefs[0]?.primaryId).toBe(expectedPrimaryId);
+            expect(contentText(result)).toContain(expectedPrimaryId);
+          } else {
+            expect(structured.xrefs).toEqual([]);
+            expect(structured.notice).toContain(`dbname filter "${dbname}"`);
+            expect(contentText(result)).toContain(`> ${structured.notice}`);
+          }
+        },
+      );
+    },
+  );
+
+  it.each(['', '   '])(
+    'treats blank/whitespace dbname %j as omitted and sends no external_db param',
+    async (dbname) => {
+      await withRealService(
+        () => Response.json(capturedHgnc),
+        async (http) => {
+          const result = await runToolContract(ensemblGetXrefs, {
+            id: 'ENSG00000141510',
+            dbname,
+          });
+          expect(result.isError).toBeUndefined();
+          expect(http.calls).toHaveLength(1);
+          expect(new URL(http.calls[0]!.request.url).searchParams.has('external_db')).toBe(false);
+          expect((result.structuredContent as XrefPageSc).totalCount).toBe(1);
+        },
+      );
+    },
+  );
 });

@@ -73,7 +73,7 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
       .string()
       .optional()
       .describe(
-        'Filter to a specific external database by its Ensembl internal name. Examples: HGNC (HGNC gene ID), Uniprot_gn (UniProt gene name), Uniprot/SWISSPROT (reviewed UniProt accession, on the translation), EntrezGene (NCBI Gene ID), MIM_GENE (OMIM disease gene), RefSeq_mRNA (NCBI RefSeq transcript), Reactome_gene (gene pathways), Reactome (translation pathways), GO (Gene Ontology terms). Transcript/translation references may require all_levels=true or the specific feature ID. Omit to return every database within the selected scope.',
+        'Filter to one specific external database by its Ensembl internal name (no % wildcards). Examples: HGNC (HGNC gene ID), Uniprot_gn (UniProt gene name), Uniprot/SWISSPROT (reviewed UniProt accession, on the translation), EntrezGene (NCBI Gene ID), MIM_GENE (OMIM disease gene), RefSeq_mRNA (NCBI RefSeq transcript), Reactome_gene (gene pathways), Reactome (translation pathways), GO (Gene Ontology terms). Transcript/translation references may require all_levels=true or the specific feature ID. Omit to return every database within the selected scope.',
       ),
     all_levels: z
       .boolean()
@@ -149,6 +149,13 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
       recovery:
         'Use ensembl_lookup_gene to verify the stable ID is current and valid. A version suffix is already dropped from an ENS… or LRG ID, so an ID still not found is mistyped or retired.',
     },
+    {
+      reason: 'invalid_dbname',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The dbname filter contains a % wildcard instead of one specific external database name.',
+      recovery:
+        'Pass one Ensembl external database name in dbname (e.g. HGNC, Uniprot/SWISSPROT), without % wildcards, or omit dbname to return every database in scope.',
+    },
   ],
 
   async handler(input, ctx) {
@@ -159,8 +166,14 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
       maxResults: input.max_results,
       offset: input.offset,
     });
-    const service = getEnsemblService();
     const dbname = input.dbname?.trim() || undefined;
+    if (dbname?.includes('%')) {
+      throw ctx.fail(
+        'invalid_dbname',
+        `dbname "${dbname}" contains a "%" wildcard; pass one specific Ensembl external database name.`,
+      );
+    }
+    const service = getEnsemblService();
 
     const xrefs = await service
       .getXrefsById(input.id.trim(), dbname, ctx, input.all_levels)

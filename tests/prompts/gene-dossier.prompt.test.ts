@@ -147,10 +147,17 @@ describe('ensemblGeneDossierPrompt', () => {
       const [geneCall, transcriptCall] = bullets as [string, string];
 
       expect(geneCall).toContain(
-        'The stable gene ID from step 1, with no dbname and all_levels left false.',
+        'The stable gene ID from step 1, with no dbname, all_levels left false, and max_results=5000',
       );
       expect(geneCall).not.toContain('all_levels=true');
-      for (const db of ['dbname=HGNC', 'dbname=EntrezGene', 'dbname=MIM_GENE']) {
+      for (const db of [
+        'dbname=HGNC',
+        'dbname=MGI',
+        'dbname=RGD',
+        'dbname=ZFIN_ID',
+        'dbname=EntrezGene',
+        'dbname=MIM_GENE',
+      ]) {
         expect(geneCall).toContain(db);
       }
 
@@ -193,5 +200,127 @@ describe('ensemblGeneDossierPrompt', () => {
     const args = ensemblGeneDossierPrompt.args!.parse({ gene_symbol: 'BRCA2' });
     const messages = await ensemblGeneDossierPrompt.generate(args);
     expect((messages[0]!.content as { type: string }).type).toBe('text');
+  });
+
+  describe('args validation, non-human VEP, untranslated genes, and xref pagination (issues #74, #84)', () => {
+    const generateText = async (input: { gene_symbol: string; species?: string }) => {
+      const args = ensemblGeneDossierPrompt.args!.parse(input);
+      const messages = await ensemblGeneDossierPrompt.generate(args);
+      return (messages[0]!.content as { type: string; text: string }).text;
+    };
+    const step = (text: string, n: number) =>
+      n < 7
+        ? text.slice(text.indexOf(`${n}. **`), text.indexOf(`${n + 1}. **`))
+        : text.slice(text.indexOf('7. **'));
+
+    it('preserves prompts/list wire schema: gene_symbol required, species optional with default homo_sapiens', () => {
+      const schema = ensemblGeneDossierPrompt.args!['~standard'].jsonSchema.input({
+        target: 'draft-2020-12',
+      }) as {
+        properties: Record<string, Record<string, unknown>>;
+        required?: string[];
+      };
+      expect(schema.required).toEqual(['gene_symbol']);
+      expect(schema.properties.gene_symbol).toMatchObject({ type: 'string' });
+      expect(schema.properties.species).toMatchObject({
+        type: 'string',
+        default: 'homo_sapiens',
+      });
+    });
+
+    it.each(['', '  ', '\t\n'])(
+      'rejects blank or whitespace-only gene_symbol %j (issue #84)',
+      (gene_symbol) => {
+        const parsed = ensemblGeneDossierPrompt.args!.safeParse({ gene_symbol });
+        expect(parsed.success).toBe(false);
+      },
+    );
+
+    it.each(['', '  ', '\t '])(
+      'defaults blank or whitespace-only species %j to homo_sapiens, matching omitted species (issue #84)',
+      async (species) => {
+        const fromBlank = await generateText({ gene_symbol: 'TP53', species });
+        const fromOmitted = await generateText({ gene_symbol: 'TP53' });
+        expect(ensemblGeneDossierPrompt.args!.parse({ gene_symbol: 'TP53', species })).toEqual({
+          gene_symbol: 'TP53',
+          species: 'homo_sapiens',
+        });
+        expect(fromBlank).toBe(fromOmitted);
+      },
+    );
+
+    it('trims padded gene_symbol and species arguments cleanly (issue #84)', async () => {
+      const parsed = ensemblGeneDossierPrompt.args!.parse({
+        gene_symbol: '  Trp53  ',
+        species: '  mus_musculus  ',
+      });
+      expect(parsed).toEqual({ gene_symbol: 'Trp53', species: 'mus_musculus' });
+      const text = await generateText({ gene_symbol: '  Trp53  ', species: '  mus_musculus  ' });
+      expect(text).toContain('**Trp53** in **mus_musculus**');
+      expect(text).toContain('symbol="Trp53"');
+      expect(text).toContain('species="mus_musculus"');
+    });
+
+    it('step 4 passes species on every ensembl_predict_variant call and keeps the rs334 example (issue #84)', async () => {
+      const mouseStep4 = step(
+        await generateText({ gene_symbol: 'Trp53', species: 'mus_musculus' }),
+        4,
+      );
+      expect(mouseStep4).toContain('species="mus_musculus"');
+      expect(mouseStep4).toContain('rs334');
+      expect(mouseStep4).toContain('HGVS');
+      expect(mouseStep4).toContain('region+allele');
+
+      const humanStep4 = step(await generateText({ gene_symbol: 'TP53' }), 4);
+      expect(humanStep4).toContain('species="homo_sapiens"');
+      expect(humanStep4).toContain('rs334');
+    });
+
+    it('step 2 handles untranslated transcripts via type_mismatch and missing canonicalTranscript without gating on biotype (issue #84)', async () => {
+      const step2 = step(await generateText({ gene_symbol: 'MALAT1' }), 2);
+      expect(step2).toContain('canonicalTranscript');
+      expect(step2).toContain('type="protein"');
+      expect(step2).toContain('type_mismatch');
+      expect(step2).toContain('N/A');
+      expect(step2).not.toMatch(/only (?:if|for|when).*protein_coding/i);
+      expect(step2).toMatch(/biotype/i);
+    });
+
+    it('step 6 uses max_results=5000 without a page-1 claim, names species nomenclature DBs, and excludes HGNC for non-human genes (issue #74)', async () => {
+      const step6 = step(
+        await generateText({ gene_symbol: 'Tp53', species: 'rattus_norvegicus' }),
+        6,
+      );
+      const bullets = step6.split('\n').filter((line) => line.startsWith('   - '));
+      expect(bullets).toHaveLength(2);
+      const [geneCall, transcriptCall] = bullets as [string, string];
+
+      expect(geneCall).toContain('max_results=5000');
+      expect(geneCall).not.toContain('with max_results=0');
+      expect(geneCall).not.toContain('core gene-level IDs on page 1');
+      expect(geneCall).toContain('nextOffset');
+      for (const db of ['HGNC', 'MGI', 'RGD', 'ZFIN_ID', 'EntrezGene', 'MIM_GENE']) {
+        expect(geneCall).toContain(db);
+      }
+      expect(geneCall).toMatch(/never.*HGNC.*non-human/i);
+      expect(geneCall).toMatch(/record none/i);
+
+      // Coordinated with #84: translated canonical transcripts keep the Swiss-Prot call; untranslated skip it.
+      expect(transcriptCall).toContain('all_levels=true');
+      expect(transcriptCall).toContain('dbname="Uniprot/SWISSPROT"');
+      expect(transcriptCall).toContain('type_mismatch');
+      expect(transcriptCall).toMatch(/skip/i);
+      expect(step6).toContain('Never pass the gene ID with all_levels=true without dbname');
+    });
+
+    it('step 7 marks protein fields N/A when step 2 found no translation while keeping all other sections (issue #84)', async () => {
+      const step7 = step(await generateText({ gene_symbol: 'MALAT1' }), 7);
+      expect(step7).toContain('N/A');
+      expect(step7).toContain('Gene overview');
+      expect(step7).toContain('Protein sequence summary');
+      expect(step7).toContain('Variant landscape');
+      expect(step7).toContain('Conservation across species');
+      expect(step7).toContain('External IDs for follow-up');
+    });
   });
 });
