@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.4](changelog/0.7.x/0.7.4.md) — 2026-12-14
+
+Validate HTTP 200 containers, check region bounds and clipping/N-padding, guard VEP aliases/alleles/HGVS versions, disambiguate homology symbols, expose version and release fields, and fix exon, strand-0, xref, and dossier edge cases.
+
 ## [0.7.3](changelog/0.7.x/0.7.3.md) — 2026-12-13
 
 Enforce lookup object types, add ensembl_get_xrefs paging, accept VEP region+allele notation, fix deletion clinical terms, and adopt mcp-ts-core 0.13.27.
