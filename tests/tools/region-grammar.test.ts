@@ -1,0 +1,261 @@
+/**
+ * @fileoverview Unit tests for shared region grammar helpers, bounds comparators,
+ * Ensembl coordinate-descriptor parsing, and clipping/padding notice builders.
+ * @module tests/tools/region-grammar.test
+ */
+
+import { describe, expect, it } from 'vitest';
+import {
+  clippedRegionNotice,
+  compareDigitStrings,
+  flankPaddingNotice,
+  isMitochondrionAlias,
+  isReversed,
+  isZeroEnd,
+  leadingChromosome,
+  mentionsInOrder,
+  mitochondrionMessage,
+  parseEnsemblCoordDesc,
+  parseRegion,
+  reversedMessage,
+  zeroEndMessage,
+} from '@/mcp-server/tools/region-grammar.js';
+
+describe('region-grammar characterization (existing transformations)', () => {
+  it('parses bare, species-prefixed, dotted-chr, ..-separated, leading-zero, and stranded regions', () => {
+    expect(parseRegion('13:32315086-32400268')).toEqual({
+      chromosome: '13',
+      region: '13:32315086-32400268',
+      start: '32315086',
+      end: '32400268',
+    });
+    expect(parseRegion('homo_sapiens:MT:00-040:-1')).toEqual({
+      species: 'homo_sapiens',
+      chromosome: 'MT',
+      region: 'MT:00-040:-1',
+      start: '0',
+      end: '40',
+    });
+    expect(parseRegion('GL000220.1:100..200:1')).toEqual({
+      chromosome: 'GL000220.1',
+      region: 'GL000220.1:100..200:1',
+      start: '100',
+      end: '200',
+    });
+    expect(parseRegion('MT:16000')).toBeUndefined();
+    expect(parseRegion('MT:1,000-2,000')).toBeUndefined();
+    expect(parseRegion('MT:-5-10')).toBeUndefined();
+  });
+
+  it('detects reversed coordinates including values past Number.MAX_SAFE_INTEGER', () => {
+    const rev = parseRegion('17:200-100')!;
+    expect(isReversed(rev)).toBe(true);
+    expect(reversedMessage('17:200-100', rev)).toBe(
+      'Region 17:200-100 is reversed: start 200 is greater than its end 100.',
+    );
+    expect(isReversed(parseRegion('17:100-100')!)).toBe(false);
+    expect(isReversed(parseRegion('17:99999999999999999999-99999999999999999998')!)).toBe(true);
+    expect(isReversed(parseRegion('17:99999999999999999998-99999999999999999999')!)).toBe(false);
+  });
+
+  it('preserves mentionsInOrder, leadingChromosome, isMitochondrionAlias, and mitochondrionMessage', () => {
+    expect(mentionsInOrder('Invalid requested region 13:abc', 'invalid', 'region')).toBe(true);
+    expect(mentionsInOrder('region is\ninvalid', 'invalid', 'region')).toBe(false);
+    expect(leadingChromosome('chrM:100-100/T')).toBe('chrM');
+    expect(leadingChromosome('MT')).toBe('MT');
+    expect(isMitochondrionAlias('chrM')).toBe(true);
+    expect(isMitochondrionAlias('CHRM')).toBe(true);
+    expect(isMitochondrionAlias('M')).toBe(true);
+    expect(isMitochondrionAlias('m')).toBe(true);
+    expect(isMitochondrionAlias('MT')).toBe(false);
+    expect(isMitochondrionAlias('chrMT')).toBe(false);
+    expect(mitochondrionMessage('chrM:100-100/T', 'chrM', 'homo_sapiens', 'MT')).toContain(
+      'Name it MT (MT:100-100/T).',
+    );
+    expect(mitochondrionMessage('chrM:1-10', 'chrM', 'plasmodium_falciparum', undefined)).toContain(
+      'ensembl_lookup_gene',
+    );
+  });
+});
+
+describe('region-grammar bounds, descriptor parsing, and notices (issue #77)', () => {
+  it('identifies zero-end regions on both sides of the rule', () => {
+    for (const input of ['MT:0-0', 'MT:00-00', 'MT:0..0', 'homo_sapiens:MT:0-0:-1']) {
+      const parsed = parseRegion(input)!;
+      expect(parsed).toBeDefined();
+      expect(isZeroEnd(parsed)).toBe(true);
+    }
+    // Hand-constructed ParsedRegion with unstripped leading zeros still triggers isZeroEnd.
+    expect(isZeroEnd({ chromosome: 'MT', region: 'MT:0-00', start: '0', end: '00' })).toBe(true);
+    for (const input of ['MT:0-1', 'MT:0-40', 'MT:1-1', 'MT:00-001']) {
+      expect(isZeroEnd(parseRegion(input)!)).toBe(false);
+    }
+    expect(zeroEndMessage('MT:0-0')).toContain('MT:0-0');
+    expect(zeroEndMessage('MT:0-0')).toContain('1-based');
+  });
+
+  it('compares digit strings accurately past Number.MAX_SAFE_INTEGER with leading zeros', () => {
+    expect(compareDigitStrings('0', '0')).toBe(0);
+    expect(compareDigitStrings('000', '0')).toBe(0);
+    expect(compareDigitStrings('0016569', '16569')).toBe(0);
+    expect(compareDigitStrings('16569', '16570')).toBe(-1);
+    expect(compareDigitStrings('16570', '16569')).toBe(1);
+    expect(compareDigitStrings('99999999999999999998', '99999999999999999999')).toBe(-1);
+    expect(compareDigitStrings('99999999999999999999', '99999999999999999998')).toBe(1);
+    expect(compareDigitStrings('99999999999999999999', '16569')).toBe(1);
+  });
+
+  it('parses Ensembl coordinate descriptors including negative starts and colons in name', () => {
+    expect(parseEnsemblCoordDesc('chromosome:GRCh38:MT:1:40:1')).toEqual({
+      assemblyName: 'GRCh38',
+      name: 'MT',
+      start: 1,
+      end: 40,
+      strand: 1,
+    });
+    expect(parseEnsemblCoordDesc('chromosome:GRCh38:MT:-423:647:1')).toEqual({
+      assemblyName: 'GRCh38',
+      name: 'MT',
+      start: -423,
+      end: 647,
+      strand: 1,
+    });
+    expect(parseEnsemblCoordDesc('chromosome:GRCh38:MT:-4:5:-1')).toEqual({
+      assemblyName: 'GRCh38',
+      name: 'MT',
+      start: -4,
+      end: 5,
+      strand: -1,
+    });
+    expect(parseEnsemblCoordDesc('chromosome:GRCh38:MT:15956:17023:-1')).toEqual({
+      assemblyName: 'GRCh38',
+      name: 'MT',
+      start: 15956,
+      end: 17023,
+      strand: -1,
+    });
+    expect(parseEnsemblCoordDesc('scaffold:Asm1:weird:name:10:20:0')).toEqual({
+      assemblyName: 'Asm1',
+      name: 'weird:name',
+      start: 10,
+      end: 20,
+      strand: 0,
+    });
+  });
+
+  it('returns undefined for non-descriptors and invalid fields in parseEnsemblCoordDesc', () => {
+    for (const bad of [
+      '',
+      'ENST00000380152',
+      'chromosome:GRCh38:13',
+      'chromosome:GRCh38:MT:1:40:2',
+      'chromosome:GRCh38:MT:abc:40:1',
+      'chromosome:GRCh38:MT:1:xyz:1',
+      ':GRCh38:MT:1:40:1',
+      'chromosome::MT:1:40:1',
+      'chromosome:GRCh38::1:40:1',
+      'chromosome:GRCh38:MT:1:99999999999999999999:1',
+    ]) {
+      expect(parseEnsemblCoordDesc(bad)).toBeUndefined();
+    }
+  });
+
+  it('formats clippedRegionNotice with and without regionLength', () => {
+    const startOnly = clippedRegionNotice({
+      chromosome: 'MT',
+      requestedStart: '0',
+      requestedEnd: '40',
+      effectiveStart: 1,
+      effectiveEnd: 40,
+    });
+    expect(startOnly).toBe(
+      'Ensembl clipped requested region MT:0-40 to MT:1-40 using 1-based coordinates.',
+    );
+
+    const endClipped = clippedRegionNotice({
+      chromosome: 'MT',
+      requestedStart: '16560',
+      requestedEnd: '16600',
+      effectiveStart: 16560,
+      effectiveEnd: 16569,
+      regionLength: 16569,
+    });
+    expect(endClipped).toBe(
+      'Ensembl clipped requested region MT:16560-16600 to MT:16560-16569 using 1-based coordinates (MT length is 16,569 bp).',
+    );
+  });
+
+  it('formats flankPaddingNotice for leading, trailing, combined, singular, and zero counts', () => {
+    expect(flankPaddingNotice({ chromosome: 'MT', leadingN: 0, trailingN: 0 })).toBeUndefined();
+
+    expect(
+      flankPaddingNotice({ chromosome: 'MT', leadingN: 0, trailingN: 5, regionLength: 16569 }),
+    ).toBe(
+      'Flank expansion extended past the bounds of MT (MT length is 16,569 bp): 5 returned bases are N padding (5 trailing N), included in length.',
+    );
+
+    expect(flankPaddingNotice({ chromosome: 'MT', leadingN: 424, trailingN: 0 })).toBe(
+      'Flank expansion extended past the bounds of MT: 424 returned bases are N padding (424 leading N), included in length.',
+    );
+
+    expect(
+      flankPaddingNotice({ chromosome: 'MT', leadingN: 3, trailingN: 5, regionLength: 16569 }),
+    ).toBe(
+      'Flank expansion extended past the bounds of MT (MT length is 16,569 bp): 8 returned bases are N padding (3 leading N and 5 trailing N), included in length.',
+    );
+
+    expect(flankPaddingNotice({ chromosome: 'MT', leadingN: 1, trailingN: 0 })).toBe(
+      'Flank expansion extended past the bounds of MT: 1 returned base is N padding (1 leading N), included in length.',
+    );
+  });
+
+  describe('linear-time scanner/comparator timing (5k -> 320k)', () => {
+    function cpuMicros(fn: () => void, batch: number): number {
+      let least = Number.POSITIVE_INFINITY;
+      for (let rep = 0; rep < 5; rep++) {
+        const start = process.threadCpuUsage();
+        for (let i = 0; i < batch; i++) fn();
+        const used = process.threadCpuUsage(start);
+        least = Math.min(least, (used.user + used.system) / batch);
+      }
+      return least;
+    }
+
+    const SHAPES = [
+      [
+        'long leading zeros in compareDigitStrings',
+        (n: number) => () => compareDigitStrings(`${'0'.repeat(n)}1`, '1'),
+      ],
+      [
+        'long colons in parseEnsemblCoordDesc',
+        (n: number) => () => parseEnsemblCoordDesc(`chromosome:GRCh38:${'a:'.repeat(n / 2)}1:10:1`),
+      ],
+      [
+        'line-break shape §1 x in parseEnsemblCoordDesc',
+        (n: number) => () => parseEnsemblCoordDesc(`${'§1 x'.repeat(n / 4)}\ny`),
+      ],
+      [
+        'line-break shape CRLF in parseEnsemblCoordDesc',
+        (n: number) => () => parseEnsemblCoordDesc('  \r\n'.repeat(n / 4)),
+      ],
+    ] as const;
+
+    it.each(SHAPES)('stays linear over %s', { timeout: 0 }, (_label, make) => {
+      const base = 5_000;
+      const max = 320_000;
+      const smallFn = make(base);
+      const largeFn = make(max);
+      cpuMicros(smallFn, 64); // warm-up
+      let growth = Number.POSITIVE_INFINITY;
+      let largeCost = 0;
+      for (let pair = 0; pair < 3; pair++) {
+        const small = cpuMicros(smallFn, 64);
+        largeCost = cpuMicros(largeFn, 2);
+        growth = Math.min(growth, largeCost / Math.max(small, 1));
+      }
+      // 64x input growth: linear stays near 64x (allow 4x slack = 256); quadratic nears 4096x.
+      expect(growth).toBeLessThan(256);
+      expect(largeCost).toBeLessThan(100_000);
+    });
+  });
+});

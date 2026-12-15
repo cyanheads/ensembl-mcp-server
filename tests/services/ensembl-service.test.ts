@@ -24,6 +24,8 @@ import {
   ENSEMBL_CALL_DEADLINE_MS,
   getEnsemblService,
   initEnsemblService,
+  REGION_INFO_CACHE_MAX,
+  REGION_INFO_TIMEOUT_MS,
 } from '@/services/ensembl/ensembl-service.js';
 
 const mockFetch = vi.fn();
@@ -2002,6 +2004,862 @@ describe('EnsemblService', () => {
         objectType: 'Translation',
         parentId: 'ENST00000335295',
       });
+    });
+  });
+
+  describe('malformed HTTP 200 container validation (issue #85)', () => {
+    it.each(TOOL_CALLS)(
+      '%s fails unretried as reasonless ServiceUnavailable on HTTP 200 {} (except POST /lookup/id)',
+      async (label, def, args) => {
+        // POST /lookup/id legitimately returns {} for all-miss batches; covered separately for non-objects.
+        if (label === 'ensembl_lookup_gene (ids)') return;
+        mockFetch.mockResolvedValue(jsonResponse({}));
+        const result = await runTool(def, args);
+        expect(result.isError).toBe(true);
+        const error = errorOf(result);
+        expect(error.code).toBe(-32000);
+        expect(error.data?.reason).toBeUndefined();
+        // Region+allele VEP sends one optional /info/assembly bounds read before the unretried /vep call.
+        const expectedCalls = label === 'ensembl_predict_variant (region)' ? 2 : 1;
+        expect(mockFetch).toHaveBeenCalledTimes(expectedCalls);
+        if (label === 'ensembl_predict_variant (region)') {
+          const vepCalls = mockFetch.mock.calls.filter(([u]) => String(u).includes('/vep/'));
+          expect(vepCalls).toHaveLength(1);
+        }
+      },
+    );
+
+    it.each([
+      ['[]', []],
+      ['null', null],
+      ['a string primitive', 'unexpected'],
+      ['a numeric primitive', 42],
+      ['an entry missing id', { ENSG00000139618: { display_name: 'BRCA2' } }],
+      ['an entry that is a primitive', { ENSG00000139618: 'BRCA2' }],
+    ])(
+      'rejects %s on POST /lookup/id (lookupGenesBatch) unretried as ServiceUnavailable',
+      async (_label, payload) => {
+        mockFetch.mockResolvedValue(jsonResponse(payload));
+        await expect(
+          getEnsemblService().lookupGenesBatch(['ENSG00000139618'], false, createMockContext()),
+        ).rejects.toMatchObject({ code: -32000 });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      ['[]', []],
+      ['null', null],
+      ['a primitive', 'oops'],
+      ['an entry missing id', { BRCA2: { display_name: 'BRCA2' } }],
+    ])(
+      'rejects %s on POST /lookup/symbol (lookupSymbolsBatch) unretried as ServiceUnavailable',
+      async (_label, payload) => {
+        mockFetch.mockResolvedValue(jsonResponse(payload));
+        await expect(
+          getEnsemblService().lookupSymbolsBatch(
+            ['BRCA2'],
+            'homo_sapiens',
+            false,
+            createMockContext(),
+          ),
+        ).rejects.toMatchObject({ code: -32000 });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      ['[]', []],
+      ['null', null],
+      ['a primitive', 123],
+    ])(
+      'rejects %s on /info/assembly/{species} (getDefaultAssemblyName & getReferenceRegions) unretried',
+      async (_label, payload) => {
+        mockFetch.mockResolvedValue(jsonResponse(payload));
+        const service = getEnsemblService();
+        const ctx = createMockContext();
+        await expect(service.getDefaultAssemblyName('homo_sapiens', ctx)).rejects.toMatchObject({
+          code: -32000,
+        });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        mockFetch.mockClear();
+        await expect(service.getReferenceRegions('homo_sapiens', ctx)).rejects.toMatchObject({
+          code: -32000,
+        });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('rejects {} on checkMitochondrionAlias as ServiceUnavailable without caching false', async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({})).mockResolvedValueOnce(
+        jsonResponse({
+          coordinate_system: 'chromosome',
+          length: 16569,
+          assembly_name: 'GRCh38',
+          synonyms: [{ dbname: 'UCSC', name: 'chrM' }],
+        }),
+      );
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+      await expect(
+        service.checkMitochondrionAlias('homo_sapiens', 'CHRM', ctx),
+      ).rejects.toMatchObject({
+        code: -32000,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      // The malformed response was not cached as false, so the next call succeeds.
+      expect(await service.checkMitochondrionAlias('homo_sapiens', 'CHRM', ctx)).toEqual({
+        resolves: true,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects {} on /xrefs/symbol (getGeneIdsBySymbol) unretried as ServiceUnavailable', async () => {
+      mockFetch.mockResolvedValue(jsonResponse({}));
+      await expect(
+        getEnsemblService().getGeneIdsBySymbol('HER2', 'homo_sapiens', createMockContext()),
+      ).rejects.toMatchObject({ code: -32000 });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects {} on lookupTranscript and missing seq on getSequenceById/Region unretried', async () => {
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+      mockFetch.mockResolvedValueOnce(jsonResponse({}));
+      await expect(service.lookupTranscript('ENST00000380152', ctx)).rejects.toMatchObject({
+        code: -32000,
+      });
+      mockFetch.mockResolvedValueOnce(jsonResponse({ id: 'ENST00000380152' }));
+      await expect(
+        service.getSequenceById('ENST00000380152', 'cdna', 0, 0, ctx),
+      ).rejects.toMatchObject({
+        code: -32000,
+      });
+      mockFetch.mockResolvedValueOnce(jsonResponse({ id: 'chromosome:GRCh38:MT:1:10:1' }));
+      await expect(
+        service.getSequenceByRegion('homo_sapiens', 'MT:1-10', 0, 0, ctx),
+      ).rejects.toMatchObject({ code: -32000 });
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('degrades non-object POST /lookup/id in getHomologyTargetSymbols cleanly without throwing', async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse([]));
+      const names = await getEnsemblService().getHomologyTargetSymbols(
+        ['ENSMUSG00000041187'],
+        createMockContext(),
+      );
+      expect(names.size).toBe(0);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('degrades non-array /info/compara/species_sets in pan_homology to target_not_compared unretried', async () => {
+      mockFetch
+        .mockResolvedValueOnce(
+          jsonResponse({ error: "Could not find a GenomeDB named 'homo_sapiens'" }, 400),
+        )
+        .mockResolvedValueOnce(jsonResponse({}));
+      await expect(
+        getEnsemblService().getHomologyById(
+          'FBgn0039044',
+          'drosophila_melanogaster',
+          'orthologues',
+          'homo_sapiens',
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({ code: -32007, data: { reason: 'target_not_compared' } });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps valid empty containers and nullable optional fields accepted', async () => {
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+
+      mockFetch.mockResolvedValueOnce(jsonResponse([]));
+      expect(
+        await service.queryRegion('homo_sapiens', '17:1-100', ['gene'], undefined, ctx),
+      ).toEqual([]);
+
+      mockFetch.mockResolvedValueOnce(jsonResponse({ species: [] }));
+      expect(await service.listSpecies(undefined, ctx)).toEqual([]);
+
+      mockFetch.mockResolvedValueOnce(jsonResponse({ data: [] }));
+      expect(
+        await service.getHomologyBySymbol('TP53', 'homo_sapiens', 'orthologues', undefined, ctx),
+      ).toEqual({ homologs: [] });
+
+      mockFetch.mockResolvedValueOnce(jsonResponse({ ENSG99999999999: null }));
+      expect(
+        (await service.lookupGenesBatch(['ENSG99999999999'], false, ctx)).get('ENSG99999999999'),
+      ).toEqual({ kind: 'not_found' });
+
+      mockFetch.mockResolvedValueOnce(jsonResponse({}));
+      expect((await service.lookupSymbolsBatch(['NO_SUCH'], 'homo_sapiens', false, ctx)).size).toBe(
+        0,
+      );
+
+      // Nullable optional fields (desc: null, version: null) from live AT2G18790.1 capture.
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          query: 'AT2G18790.1',
+          id: 'AT2G18790.1',
+          desc: null,
+          molecule: 'dna',
+          version: null,
+          seq: 'ACGT',
+        }),
+      );
+      const seq = await service.getSequenceById('AT2G18790.1', 'cdna', 0, 0, ctx);
+      expect(seq).toEqual({
+        id: 'AT2G18790.1',
+        type: 'cdna',
+        seq: 'ACGT',
+        length: 4,
+        molecule: 'dna',
+      });
+    });
+  });
+
+  describe('resolved record versions and species release (issue #87)', () => {
+    it('propagates numeric version on genes, expanded transcripts, transcripts, and sequences', async () => {
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          id: 'ENSG00000141510',
+          display_name: 'TP53',
+          version: 21,
+          object_type: 'Gene',
+          Transcript: [
+            { id: 'ENST00000269305', is_canonical: 1, version: 9 },
+            { id: 'ENST00000413465', is_canonical: 0, version: null },
+          ],
+        }),
+      );
+      const gene = await service.lookupGene('TP53', 'homo_sapiens', true, ctx);
+      expect(gene.version).toBe(21);
+      expect(gene.transcripts?.[0]?.version).toBe(9);
+      expect(gene.transcripts?.[1]).not.toHaveProperty('version');
+
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          id: 'ENST00000380152',
+          object_type: 'Transcript',
+          Parent: 'ENSG00000139618',
+          version: 8,
+        }),
+      );
+      const tx = await service.lookupTranscript('ENST00000380152.7', ctx);
+      expect(tx).toMatchObject({
+        kind: 'transcript',
+        transcript: { id: 'ENST00000380152', version: 8 },
+      });
+
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          query: 'ENST00000380152',
+          id: 'ENST00000380152',
+          version: 8,
+          molecule: 'dna',
+          desc: null,
+          seq: 'AGAGGCGG',
+        }),
+      );
+      const seq = await service.getSequenceById('ENST00000380152.7', 'cdna', 0, 0, ctx);
+      expect(seq).toMatchObject({ id: 'ENST00000380152', version: 8 });
+      expect(seq).not.toHaveProperty('description');
+    });
+
+    it('omits version when null, absent, or non-numeric and never infers it from the ID', async () => {
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          id: 'AT2G18790.1',
+          object_type: 'Transcript',
+          version: null,
+        }),
+      );
+      const tx = await service.lookupTranscript('AT2G18790.1', ctx);
+      expect(tx).toMatchObject({ kind: 'transcript', transcript: { id: 'AT2G18790.1' } });
+      expect(
+        (tx as { kind: 'transcript'; transcript: Record<string, unknown> }).transcript,
+      ).not.toHaveProperty('version');
+
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          id: 'chromosome:GRCh38:17:7668402:7668420:1',
+          molecule: 'dna',
+          seq: 'ACGTACGT',
+        }),
+      );
+      const regionSeq = await service.getSequenceByRegion(
+        'homo_sapiens',
+        '17:7668402-7668420',
+        0,
+        0,
+        ctx,
+      );
+      expect(regionSeq).not.toHaveProperty('version');
+
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          id: 'ENSG00000141510',
+          version: '21' as unknown as number,
+        }),
+      );
+      const weirdGene = await service.lookupGene('TP53', 'homo_sapiens', false, ctx);
+      expect(weirdGene).not.toHaveProperty('version');
+    });
+
+    it('propagates numeric release on SpeciesInfo and omits it when null or absent', async () => {
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          species: [
+            { name: 'homo_sapiens', assembly: 'GRCh38.p14', release: 116 },
+            { name: 'arabidopsis_thaliana', assembly: 'TAIR10', release: null },
+            { name: 'saccharomyces_cerevisiae', assembly: 'R64-1-1' },
+            { name: 'danio_rerio', release: '116' as unknown as number },
+          ],
+        }),
+      );
+      const list = await getEnsemblService().listSpecies(undefined, createMockContext());
+      expect(list[0]).toMatchObject({ name: 'homo_sapiens', release: 116 });
+      expect(list[1]).not.toHaveProperty('release');
+      expect(list[2]).not.toHaveProperty('release');
+      expect(list[3]).not.toHaveProperty('release');
+    });
+  });
+
+  describe('multi-gene symbol homology disambiguation (issue #75)', () => {
+    const PRKD2_ENTRY = {
+      id: 'ENSG00000105287',
+      homologies: [
+        {
+          type: 'ortholog_one2one',
+          taxonomy_level: 'Euarchontoglires',
+          target: {
+            id: 'ENSMUSG00000041187',
+            species: 'mus_musculus',
+            protein_id: 'ENSMUSP00000131192',
+            perc_id: 95.5429,
+            perc_pos: 97.4857,
+          },
+        },
+      ],
+    };
+    const PKD2_ENTRY = {
+      id: 'ENSG00000118762',
+      homologies: [
+        {
+          type: 'ortholog_one2one',
+          taxonomy_level: 'Euarchontoglires',
+          target: {
+            id: 'ENSMUSG00000034462',
+            species: 'mus_musculus',
+            protein_id: 'ENSMUSP00000084041',
+            perc_id: 90.3727,
+            perc_pos: 93.9959,
+          },
+        },
+      ],
+    };
+    const ABCB1_ENTRY = {
+      id: 'ENSG00000085563',
+      homologies: [
+        {
+          type: 'ortholog_one2many',
+          target: { id: 'ENSMUSG00000040584', species: 'mus_musculus' },
+        },
+        {
+          type: 'ortholog_one2many',
+          target: { id: 'ENSMUSG00000028970', species: 'mus_musculus' },
+        },
+      ],
+    };
+    const TBC1D9_ENTRY = {
+      id: 'ENSG00000109436',
+      homologies: [
+        {
+          type: 'ortholog_one2one',
+          target: { id: 'ENSMUSG00000031709', species: 'mus_musculus' },
+        },
+      ],
+    };
+    const MDR1_CANDIDATE_NAMES = {
+      ENSG00000085563: { id: 'ENSG00000085563', display_name: 'ABCB1' },
+      ENSG00000109436: { id: 'ENSG00000109436', display_name: 'TBC1D9' },
+    };
+
+    it.each([
+      ['PRKD2 first (live Ensembl order)', [PRKD2_ENTRY, PKD2_ENTRY]],
+      ['PKD2 first (reversed order)', [PKD2_ENTRY, PRKD2_ENTRY]],
+    ])('resolves PKD2 to ENSG00000118762 in 2 requests (%s)', async (_label, data) => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ data }))
+        .mockResolvedValueOnce(jsonResponse({ id: 'ENSG00000118762', display_name: 'PKD2' }));
+
+      const result = await getEnsemblService().getHomologyBySymbol(
+        'PKD2',
+        'homo_sapiens',
+        'orthologues',
+        'mus_musculus',
+        createMockContext(),
+      );
+      expect(result.resolvedQueryId).toBe('ENSG00000118762');
+      expect(result.homologs.map((h) => h.targetId)).toEqual(['ENSMUSG00000034462']);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch.mock.calls[1]?.[0]).toBe(
+        'https://rest.ensembl.org/lookup/symbol/homo_sapiens/PKD2',
+      );
+    });
+
+    it.each([
+      ['TBC1D9 first', [TBC1D9_ENTRY, ABCB1_ENTRY]],
+      ['ABCB1 first', [ABCB1_ENTRY, TBC1D9_ENTRY]],
+      [
+        'second candidate has empty homologies[] (live MDR1 yeast capture)',
+        [ABCB1_ENTRY, { id: 'ENSG00000109436', homologies: [] }],
+      ],
+    ])(
+      'fails ambiguous_symbol in 3 requests with deterministically sorted candidates (%s)',
+      async (_label, data) => {
+        mockFetch
+          .mockResolvedValueOnce(jsonResponse({ data }))
+          .mockResolvedValueOnce(
+            jsonResponse({ error: 'No valid lookup found for symbol MDR1' }, 400),
+          )
+          .mockResolvedValueOnce(jsonResponse(MDR1_CANDIDATE_NAMES));
+
+        const err = await getEnsemblService()
+          .getHomologyBySymbol(
+            'MDR1',
+            'homo_sapiens',
+            'orthologues',
+            'mus_musculus',
+            createMockContext(),
+          )
+          .catch((e: unknown) => e);
+
+        expect(err).toBeInstanceOf(McpError);
+        expect(err).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'ambiguous_symbol',
+            candidates: [
+              { id: 'ENSG00000085563', displayName: 'ABCB1' },
+              { id: 'ENSG00000109436', displayName: 'TBC1D9' },
+            ],
+          },
+        });
+        expect((err as McpError).message).toContain(
+          'ABCB1 (ENSG00000085563), TBC1D9 (ENSG00000109436)',
+        );
+        expect(mockFetch).toHaveBeenCalledTimes(3);
+      },
+    );
+
+    it('fails ambiguous_symbol when /lookup/symbol resolves to an ID absent from data[]', async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ data: [TBC1D9_ENTRY, ABCB1_ENTRY] }))
+        .mockResolvedValueOnce(jsonResponse({ id: 'ENSG00000999999', display_name: 'OTHER' }))
+        .mockResolvedValueOnce(jsonResponse(MDR1_CANDIDATE_NAMES));
+
+      await expect(
+        getEnsemblService().getHomologyBySymbol(
+          'MDR1',
+          'homo_sapiens',
+          'orthologues',
+          'mus_musculus',
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'ambiguous_symbol' },
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('falls back to bare IDs in ambiguous_symbol when candidate-name POST /lookup/id fails', async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ data: [TBC1D9_ENTRY, ABCB1_ENTRY] }))
+        .mockResolvedValueOnce(
+          jsonResponse({ error: 'No valid lookup found for symbol MDR1' }, 400),
+        )
+        .mockResolvedValueOnce(htmlPage());
+
+      const err = await getEnsemblService()
+        .getHomologyBySymbol(
+          'MDR1',
+          'homo_sapiens',
+          'orthologues',
+          'mus_musculus',
+          createMockContext(),
+        )
+        .catch((e: unknown) => e);
+
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'ambiguous_symbol',
+          candidates: [{ id: 'ENSG00000085563' }, { id: 'ENSG00000109436' }],
+        },
+      });
+      expect((err as McpError).message).toContain('ENSG00000085563, ENSG00000109436');
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('propagates caller cancellation during candidate-name POST /lookup/id', async () => {
+      const controller = new AbortController();
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ data: [TBC1D9_ENTRY, ABCB1_ENTRY] }))
+        .mockResolvedValueOnce(
+          jsonResponse({ error: 'No valid lookup found for symbol MDR1' }, 400),
+        )
+        .mockImplementationOnce((_url: string, init?: RequestInit) => {
+          const signal = init!.signal!;
+          queueMicrotask(() => controller.abort());
+          return onAbort(signal);
+        });
+
+      await expect(
+        getEnsemblService().getHomologyBySymbol(
+          'MDR1',
+          'homo_sapiens',
+          'orthologues',
+          'mus_musculus',
+          createMockContext({ signal: controller.signal }),
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('propagates a non-miss outage on /lookup/symbol as itself, never as ambiguous_symbol', async () => {
+      vi.useFakeTimers();
+      try {
+        mockFetch
+          .mockResolvedValueOnce(jsonResponse({ data: [PRKD2_ENTRY, PKD2_ENTRY] }))
+          .mockResolvedValue(htmlPage());
+        const tracked = track(
+          getEnsemblService().getHomologyBySymbol(
+            'PKD2',
+            'homo_sapiens',
+            'orthologues',
+            'mus_musculus',
+            createMockContext(),
+          ),
+        );
+        await vi.runAllTimersAsync();
+        await tracked.done;
+        expect(tracked.state.error).toMatchObject({ code: -32000 });
+        expect((tracked.state.error as McpError).data?.reason).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('makes zero extra disambiguation requests when data[] has 0 or 1 distinct source gene', async () => {
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          data: [
+            {
+              id: 'ENSG00000141736',
+              homologies: [{ target: { id: 'ENSMUSG00000020312', species: 'mus_musculus' } }],
+            },
+          ],
+        }),
+      );
+      const her2 = await service.getHomologyBySymbol(
+        'HER2',
+        'homo_sapiens',
+        'orthologues',
+        'mus_musculus',
+        ctx,
+      );
+      expect(her2.resolvedQueryId).toBe('ENSG00000141736');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('applies multi-gene disambiguation after pan_homology fallback', async () => {
+      mockFetch
+        .mockResolvedValueOnce(
+          jsonResponse({ error: "Could not find a GenomeDB named 'arabidopsis_thaliana'" }, 400),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse([{ species_set: ['homo_sapiens', 'arabidopsis_thaliana'] }]),
+        )
+        .mockResolvedValueOnce(jsonResponse({ data: [PRKD2_ENTRY, PKD2_ENTRY] }))
+        .mockResolvedValueOnce(jsonResponse({ id: 'ENSG00000118762', display_name: 'PKD2' }));
+
+      const result = await getEnsemblService().getHomologyBySymbol(
+        'PKD2',
+        'homo_sapiens',
+        'orthologues',
+        'arabidopsis_thaliana',
+        createMockContext(),
+      );
+      expect(result.comparison).toBe('pan_homology');
+      expect(result.resolvedQueryId).toBe('ENSG00000118762');
+      expect(mockFetch).toHaveBeenCalledTimes(4);
+    });
+  });
+
+  describe('cached bounded getRegionInfo and alias seeding (issues #77, #78, #79)', () => {
+    it('fetches and caches length + assemblyName per (species.toLowerCase(), regionName)', async () => {
+      mockFetch
+        .mockResolvedValueOnce(
+          jsonResponse({
+            coordinate_system: 'chromosome',
+            length: 83257441,
+            assembly_name: 'GRCh38',
+          }),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            coordinate_system: 'chromosome',
+            length: 16569,
+            assembly_name: 'GRCh38',
+          }),
+        );
+
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+      expect(await service.getRegionInfo('homo_sapiens', 'chr17', ctx)).toEqual({
+        length: 83257441,
+        assemblyName: 'GRCh38',
+      });
+      // Case-insensitive species cache hit -> 0 extra fetches.
+      expect(await service.getRegionInfo('Homo_Sapiens', 'chr17', ctx)).toEqual({
+        length: 83257441,
+        assemblyName: 'GRCh38',
+      });
+      expect(await service.getRegionInfo('homo_sapiens', 'MT', ctx)).toEqual({
+        length: 16569,
+        assemblyName: 'GRCh38',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch.mock.calls[0]?.[0]).toBe(
+        'https://rest.ensembl.org/info/assembly/homo_sapiens/chr17',
+      );
+      expect(mockFetch.mock.calls[1]?.[0]).toBe(
+        'https://rest.ensembl.org/info/assembly/homo_sapiens/MT',
+      );
+    });
+
+    it('keeps regionName case-sensitive so CHRM and chrM never collide in cache', async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ length: 16569, assembly_name: 'GRCh38' }))
+        .mockResolvedValueOnce(jsonResponse({ length: 140567, assembly_name: 'GRCh38' }));
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+      expect(await service.getRegionInfo('homo_sapiens', 'CHRM', ctx)).toEqual({
+        length: 16569,
+        assemblyName: 'GRCh38',
+      });
+      expect(await service.getRegionInfo('homo_sapiens', 'chrM', ctx)).toEqual({
+        length: 140567,
+        assemblyName: 'GRCh38',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('seeds the regionInfo cache from a resolving checkMitochondrionAlias response (0 extra calls)', async () => {
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({
+          is_chromosome: 1,
+          coordinate_system: 'chromosome',
+          length: 16569,
+          assembly_name: 'GRCh38',
+          synonyms: [{ dbname: 'UCSC', name: 'chrM' }],
+        }),
+      );
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+      expect(await service.checkMitochondrionAlias('homo_sapiens', 'CHRM', ctx)).toEqual({
+        resolves: true,
+      });
+      expect(await service.getRegionInfo('homo_sapiens', 'CHRM', ctx)).toEqual({
+        length: 16569,
+        assemblyName: 'GRCh38',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not seed regionInfo from a non-resolving checkMitochondrionAlias patch scaffold', async () => {
+      mockFetch
+        .mockResolvedValueOnce(
+          jsonResponse({
+            coordinate_system: 'scaffold',
+            length: 140567,
+            synonyms: [{ dbname: 'INSDC', name: 'MU273394.1' }],
+          }),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            default_coord_system_version: 'GRCh38',
+            top_level_region: [{ name: 'MT' }],
+          }),
+        )
+        .mockResolvedValueOnce(jsonResponse({ length: 16569, assembly_name: 'GRCh38' }));
+
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+      expect(await service.checkMitochondrionAlias('homo_sapiens', 'chrM', ctx)).toEqual({
+        resolves: false,
+        mitochondrion: 'MT',
+      });
+      expect(await service.getRegionInfo('homo_sapiens', 'chrM', ctx)).toEqual({
+        length: 16569,
+        assemblyName: 'GRCh38',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([
+      ['HTTP 503 HTML outage', () => htmlPage()],
+      [
+        'HTTP 400 error envelope',
+        () => jsonResponse({ error: 'No slice found for location bad' }, 400),
+      ],
+      ['malformed HTTP 200 {}', () => jsonResponse({})],
+      ['non-positive length', () => jsonResponse({ length: 0 })],
+      ['non-integer length', () => jsonResponse({ length: 12.5 })],
+      ['array payload', () => jsonResponse([])],
+    ])(
+      'degrades %s to undefined with 0 retries and never caches the failure',
+      async (_label, response) => {
+        mockFetch
+          .mockResolvedValueOnce(response())
+          .mockResolvedValueOnce(jsonResponse({ length: 16569, assembly_name: 'GRCh38' }));
+
+        const service = getEnsemblService();
+        const ctx = createMockContext();
+        expect(await service.getRegionInfo('homo_sapiens', 'MT', ctx)).toBeUndefined();
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(await service.getRegionInfo('homo_sapiens', 'MT', ctx)).toEqual({
+          length: 16569,
+          assemblyName: 'GRCh38',
+        });
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('bounds a stalled /info/assembly call by REGION_INFO_TIMEOUT_MS with no retries and returns undefined', async () => {
+      vi.useFakeTimers();
+      try {
+        mockFetch.mockImplementation(stalledFetch);
+        const tracked = track(
+          getEnsemblService().getRegionInfo('homo_sapiens', '17', createMockContext()),
+        );
+        await vi.advanceTimersByTimeAsync(REGION_INFO_TIMEOUT_MS - 1);
+        expect(tracked.state.settledAt).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        await tracked.done;
+        expect(tracked.state.settledAt).toBe(REGION_INFO_TIMEOUT_MS);
+        expect(tracked.state.error).toBeUndefined();
+        expect(tracked.state.value).toBeUndefined();
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('propagates caller cancellation immediately with AbortError and aborts the in-flight fetch', async () => {
+      const controller = new AbortController();
+      let fetchSignal: AbortSignal | undefined;
+      mockFetch.mockImplementationOnce((_url: string, init?: RequestInit) => {
+        fetchSignal = init!.signal!;
+        queueMicrotask(() => controller.abort());
+        return onAbort(fetchSignal);
+      });
+
+      await expect(
+        getEnsemblService().getRegionInfo(
+          'homo_sapiens',
+          '17',
+          createMockContext({ signal: controller.signal }),
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fetchSignal?.aborted).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('evicts the least-recently-used entry once REGION_INFO_CACHE_MAX is exceeded', async () => {
+      mockFetch.mockImplementation(async (url: string) => {
+        const name = decodeURIComponent(new URL(url).pathname.split('/').pop()!);
+        return jsonResponse({ length: Number(name.slice(1)) + 100 });
+      });
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+
+      // Fill cache to capacity: r0..r(MAX-1), then touch r0 so r1 becomes the LRU victim.
+      for (let i = 0; i < REGION_INFO_CACHE_MAX; i++) {
+        await service.getRegionInfo('homo_sapiens', `r${i}`, ctx);
+      }
+      await service.getRegionInfo('homo_sapiens', 'r0', ctx);
+      expect(mockFetch).toHaveBeenCalledTimes(REGION_INFO_CACHE_MAX);
+
+      // Adding one more evicts r1, keeping r0 cached.
+      await service.getRegionInfo('homo_sapiens', `r${REGION_INFO_CACHE_MAX}`, ctx);
+      expect(mockFetch).toHaveBeenCalledTimes(REGION_INFO_CACHE_MAX + 1);
+
+      await service.getRegionInfo('homo_sapiens', 'r0', ctx);
+      expect(mockFetch).toHaveBeenCalledTimes(REGION_INFO_CACHE_MAX + 1);
+
+      await service.getRegionInfo('homo_sapiens', 'r1', ctx);
+      expect(mockFetch).toHaveBeenCalledTimes(REGION_INFO_CACHE_MAX + 2);
+    });
+  });
+
+  describe('integer version/release guards (verify fix round)', () => {
+    it('omits non-integer float version and release values instead of forwarding floats to int schemas', async () => {
+      mockFetch
+        .mockResolvedValueOnce(
+          jsonResponse({
+            id: 'ENSG00000141510',
+            object_type: 'Gene',
+            version: 21.5,
+            Transcript: [{ id: 'ENST00000269305', version: 9.25 }],
+          }),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            id: 'ENST00000380152',
+            seq: 'ACGT',
+            molecule: 'cdna',
+            version: 8.5,
+          }),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            species: [
+              {
+                name: 'homo_sapiens',
+                display_name: 'Human',
+                assembly: 'GRCh38',
+                taxon_id: '9606',
+                division: 'EnsemblVertebrates',
+                release: 116.5,
+              },
+            ],
+          }),
+        );
+
+      const service = getEnsemblService();
+      const ctx = createMockContext();
+      const lookup = await service.lookupGeneById('ENSG00000141510', true, ctx);
+      expect(lookup.kind).toBe('gene');
+      if (lookup.kind === 'gene') {
+        expect(lookup.gene).not.toHaveProperty('version');
+        expect(lookup.gene.transcripts?.[0]).not.toHaveProperty('version');
+      }
+      const seq = await service.getSequenceById('ENST00000380152', 'cdna', 0, 0, ctx);
+      expect(seq).not.toHaveProperty('version');
+      const species = await service.listSpecies('EnsemblVertebrates', ctx);
+      expect(species[0]).not.toHaveProperty('release');
     });
   });
 });

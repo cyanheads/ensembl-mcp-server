@@ -21,6 +21,7 @@ import type {
   AliasResolution,
   EnsemblErrorEnvelope,
   GeneRecord,
+  HomologyAmbiguousCandidate,
   HomologyEntry,
   HomologyResult,
   MitochondrionAliasCheck,
@@ -39,6 +40,7 @@ import type {
   RawVepRecord,
   RawXrefEntry,
   RawXrefSymbolEntry,
+  RegionInfo,
   SequenceRecord,
   SpeciesInfo,
   TranscriptRecord,
@@ -102,6 +104,107 @@ const SYMBOL_LOOKUP_CHUNK = 5;
 const SYMBOL_LOOKUP_CONCURRENCY = 3;
 /** One budget across every name request of a call, inside its remaining call deadline. */
 const SYMBOL_LOOKUP_BUDGET_MS = 10_000;
+
+/**
+ * Short secondary timeout for optional `/info/assembly/:species/:region` reads so an
+ * outage on assembly info never starves VEP or overlap calls.
+ */
+export const REGION_INFO_TIMEOUT_MS = 8_000;
+
+/** Maximum entries kept in the process-level region-info cache (LRU eviction). */
+export const REGION_INFO_CACHE_MAX = 2_000;
+
+/** Ensembl's answer when `/lookup/symbol` has no gene with that current name. */
+const DIRECT_SYMBOL_MISS = /No valid lookup found for symbol/i;
+
+/**
+ * Worded to match no tool's input-error regex (`parse`, `invalid`, `malformed`,
+ * `not found`, `species`, `unrecognized`, `no valid lookup`).
+ */
+const UNEXPECTED_SHAPE_MESSAGE = 'Ensembl API returned an unexpected response shape.';
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function safeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value);
+}
+
+function unexpectedShape(expected: string): McpError {
+  return serviceUnavailable(UNEXPECTED_SHAPE_MESSAGE, { expected });
+}
+
+function assertPlainObject(value: unknown, expected: string): Record<string, unknown> {
+  if (!isPlainObject(value)) throw unexpectedShape(expected);
+  return value;
+}
+
+function assertArray<T>(value: unknown): T[] {
+  if (!Array.isArray(value)) throw unexpectedShape('array');
+  return value as T[];
+}
+
+function assertLookupRecord<T extends { id: string }>(value: unknown): T {
+  const obj = assertPlainObject(value, 'lookup_record');
+  if (typeof obj.id !== 'string' || obj.id.length === 0) throw unexpectedShape('lookup_record');
+  return obj as T;
+}
+
+function assertLookupMap<T extends { id: string }>(value: unknown): Record<string, T | null> {
+  const obj = assertPlainObject(value, 'lookup_map');
+  for (const entry of Object.values(obj)) {
+    if (entry === null) continue;
+    if (!isPlainObject(entry) || typeof entry.id !== 'string' || entry.id.length === 0) {
+      throw unexpectedShape('lookup_map');
+    }
+  }
+  return obj as Record<string, T | null>;
+}
+
+function assertSequenceRecord(value: unknown): RawSequenceRecord {
+  const obj = assertPlainObject(value, 'sequence_record');
+  if (typeof obj.id !== 'string' || obj.id.length === 0 || typeof obj.seq !== 'string') {
+    throw unexpectedShape('sequence_record');
+  }
+  return obj as RawSequenceRecord;
+}
+
+function assertHomologyResponse(value: unknown): RawHomologyResponse {
+  const obj = assertPlainObject(value, 'homology_response');
+  if (!Array.isArray(obj.data)) throw unexpectedShape('homology_response');
+  return obj as RawHomologyResponse;
+}
+
+function assertSpeciesResponse(value: unknown): RawSpeciesResponse {
+  const obj = assertPlainObject(value, 'species_response');
+  if (!Array.isArray(obj.species)) throw unexpectedShape('species_response');
+  return obj as RawSpeciesResponse;
+}
+
+function assertRegionSynonyms(value: unknown): RawRegionInfo {
+  const obj = assertPlainObject(value, 'region_synonyms');
+  if (!Array.isArray(obj.synonyms)) throw unexpectedShape('region_synonyms');
+  return obj as RawRegionInfo;
+}
+
+function parseRegionInfo(value: unknown): RegionInfo | undefined {
+  if (!isPlainObject(value)) return undefined;
+  if (typeof value.length !== 'number' || !Number.isInteger(value.length) || value.length <= 0) {
+    return undefined;
+  }
+  const assemblyName =
+    typeof value.assembly_name === 'string' && value.assembly_name
+      ? value.assembly_name
+      : undefined;
+  return { length: value.length, ...(assemblyName && { assemblyName }) };
+}
+
+function isDirectSymbolMiss(err: unknown): boolean {
+  if (!(err instanceof McpError)) return false;
+  if (err.code === JsonRpcErrorCode.NotFound) return true;
+  return err.code === JsonRpcErrorCode.ValidationError && DIRECT_SYMBOL_MISS.test(err.message);
+}
 
 /**
  * Waits on a load other calls may share, for one call: the load's answer, or a rejection
@@ -246,6 +349,7 @@ function normalizeGene(raw: RawGeneRecord): GeneRecord {
     : raw.canonical_transcript;
   return {
     id: raw.id,
+    ...(safeInteger(raw.version) && { version: raw.version }),
     ...(canonical && { canonicalTranscript: canonical }),
     ...(raw.object_type === 'Transcript' && raw.Parent && { parentGeneId: raw.Parent }),
     ...(raw.species && { species: raw.species }),
@@ -262,6 +366,7 @@ function normalizeGene(raw: RawGeneRecord): GeneRecord {
         const maneSelect = t.MANE?.find((entry) => entry.type === 'MANE_Select')?.refseq_match;
         return {
           id: t.id,
+          ...(safeInteger(t.version) && { version: t.version }),
           ...(maneSelect && { maneSelect }),
           ...(t.display_name && { displayName: t.display_name }),
           ...(t.biotype && { biotype: t.biotype }),
@@ -279,6 +384,7 @@ function normalizeGene(raw: RawGeneRecord): GeneRecord {
 function normalizeTranscript(raw: RawTranscriptRecord): TranscriptRecord {
   return {
     id: raw.id,
+    ...(safeInteger(raw.version) && { version: raw.version }),
     ...(raw.Parent && { parentGeneId: raw.Parent }),
     ...(raw.display_name && { displayName: raw.display_name }),
     ...(raw.biotype && { biotype: raw.biotype }),
@@ -309,6 +415,7 @@ function otherObject(raw: RawLookupObject, ...expected: string[]): OtherObject |
 function normalizeSequence(raw: RawSequenceRecord, type: string): SequenceRecord {
   return {
     id: raw.id,
+    ...(safeInteger(raw.version) && { version: raw.version }),
     type,
     seq: raw.seq,
     length: raw.seq.length,
@@ -441,8 +548,9 @@ function normalizeVep(raw: RawVepRecord): VepRecord {
   };
 }
 
-function normalizeHomology(raw: RawHomologyResponse, sourceId: string): HomologyResult {
-  const dataEntry = raw.data?.find((d) => d.id === sourceId) ?? raw.data?.[0];
+type RawHomologyDataEntry = NonNullable<RawHomologyResponse['data']>[number];
+
+function normalizeHomologyEntry(dataEntry: RawHomologyDataEntry | undefined): HomologyResult {
   const homologs: HomologyEntry[] = (dataEntry?.homologies ?? []).map((h) => ({
     targetId: h.target?.id ?? h.id,
     ...(h.target?.protein_id && { targetProteinId: h.target.protein_id }),
@@ -468,6 +576,11 @@ function normalizeHomology(raw: RawHomologyResponse, sourceId: string): Homology
   };
 }
 
+function normalizeHomology(raw: RawHomologyResponse, sourceId: string): HomologyResult {
+  const dataEntry = raw.data?.find((d) => d.id === sourceId) ?? raw.data?.[0];
+  return normalizeHomologyEntry(dataEntry);
+}
+
 function normalizeXref(raw: RawXrefEntry): XrefEntry {
   return {
     ...(raw.dbname && { dbname: raw.dbname }),
@@ -489,6 +602,7 @@ function normalizeSpecies(raw: RawSpeciesResponse): SpeciesInfo[] {
     ...(s.taxon_id && { taxonId: s.taxon_id }),
     ...(s.assembly && { assembly: s.assembly }),
     ...(s.division && { division: s.division }),
+    ...(safeInteger(s.release) && { release: s.release }),
   }));
 }
 
@@ -539,6 +653,11 @@ export class EnsemblService {
    * mitochondrion, kept for the process lifetime on the same grounds.
    */
   private readonly mitochondrionAliases = new Map<string, boolean>();
+  /**
+   * Length and assembly per `(species.toLowerCase(), regionName)`, bounded to
+   * {@link REGION_INFO_CACHE_MAX} entries with LRU eviction; failures are never cached.
+   */
+  private readonly regionInfo = new Map<string, RegionInfo>();
   /**
    * When each tool call's first upstream request started, keyed by the call's
    * Context: every later request of the call spends the same
@@ -681,7 +800,7 @@ export class EnsemblService {
   ): Promise<GeneRecord> {
     const expand = expandTranscripts ? '?expand=1&mane=1' : '';
     const path = `/lookup/symbol/${encodeURIComponent(species)}/${encodeURIComponent(symbol)}${expand}`;
-    const raw = await this.fetchWithRetry<RawGeneRecord>(path, ctx);
+    const raw = assertLookupRecord<RawGeneRecord>(await this.fetchWithRetry<unknown>(path, ctx));
     return normalizeGene(raw);
   }
 
@@ -695,18 +814,20 @@ export class EnsemblService {
     let raw: RawGeneRecord;
     if (expandTranscripts) {
       try {
-        raw = await this.fetchWithRetry<RawGeneRecord>(`${path}?expand=1&mane=1`, ctx);
+        raw = assertLookupRecord<RawGeneRecord>(
+          await this.fetchWithRetry<unknown>(`${path}?expand=1&mane=1`, ctx),
+        );
       } catch (err) {
         if (!(err instanceof McpError) || !err.message.startsWith(EXPAND_REFUSED)) throw err;
         const other = otherObject(
-          await this.fetchWithRetry<RawLookupObject>(path, ctx),
+          assertLookupRecord<RawLookupObject>(await this.fetchWithRetry<unknown>(path, ctx)),
           ...expected,
         );
         if (!other) throw err;
         return other;
       }
     } else {
-      raw = await this.fetchWithRetry<RawGeneRecord>(path, ctx);
+      raw = assertLookupRecord<RawGeneRecord>(await this.fetchWithRetry<unknown>(path, ctx));
     }
     return otherObject(raw, ...expected) ?? { kind: 'gene', gene: normalizeGene(raw) };
   }
@@ -757,10 +878,12 @@ export class EnsemblService {
     const body: Record<string, unknown> = { ids: uniqueKeys };
     if (expandTranscripts) body.expand = 1;
     const path = `/lookup/id${expandTranscripts ? '?expand=1&mane=1' : ''}`;
-    const raw = await this.fetchWithRetry<Record<string, RawGeneRecord | null>>(path, ctx, {
-      method: 'POST',
-      body,
-    });
+    const raw = assertLookupMap<RawGeneRecord>(
+      await this.fetchWithRetry<unknown>(path, ctx, {
+        method: 'POST',
+        body,
+      }),
+    );
 
     let unexpanded: Record<string, RawGeneRecord | null> | undefined;
     let typeCheckError: McpError | undefined;
@@ -768,10 +891,11 @@ export class EnsemblService {
       const missingKeys = uniqueKeys.filter((key) => !Object.hasOwn(raw, key) || !raw[key]);
       if (missingKeys.length > 0) {
         try {
-          unexpanded = await this.fetchWithRetry<Record<string, RawGeneRecord | null>>(
-            '/lookup/id',
-            ctx,
-            { method: 'POST', body: { ids: missingKeys } },
+          unexpanded = assertLookupMap<RawGeneRecord>(
+            await this.fetchWithRetry<unknown>('/lookup/id', ctx, {
+              method: 'POST',
+              body: { ids: missingKeys },
+            }),
           );
         } catch (err) {
           if (
@@ -818,10 +942,12 @@ export class EnsemblService {
   ): Promise<Map<string, GeneRecord>> {
     const body: Record<string, unknown> = { symbols };
     if (expandTranscripts) body.expand = 1;
-    const raw = await this.fetchWithRetry<Record<string, RawGeneRecord | null>>(
-      `/lookup/symbol/${encodeURIComponent(species)}${expandTranscripts ? '?expand=1&mane=1' : ''}`,
-      ctx,
-      { method: 'POST', body },
+    const raw = assertLookupMap<RawGeneRecord>(
+      await this.fetchWithRetry<unknown>(
+        `/lookup/symbol/${encodeURIComponent(species)}${expandTranscripts ? '?expand=1&mane=1' : ''}`,
+        ctx,
+        { method: 'POST', body },
+      ),
     );
     const result = new Map<string, GeneRecord>();
     for (const [k, v] of Object.entries(raw)) {
@@ -841,12 +967,14 @@ export class EnsemblService {
    */
   async getGeneIdsBySymbol(symbol: string, species: string, ctx: Context): Promise<string[]> {
     const path = `/xrefs/symbol/${encodeURIComponent(species)}/${encodeURIComponent(symbol)}?object_type=gene`;
-    const raw = await this.fetchWithRetry<RawXrefSymbolEntry[]>(path, ctx).catch((err: unknown) => {
+    const raw = await this.fetchWithRetry<unknown>(path, ctx).catch((err: unknown) => {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) return [];
       throw err;
     });
-    if (!Array.isArray(raw)) return [];
-    return [...new Set(raw.map((r) => r.id).filter((id) => id && !id.startsWith('LRG_')))].sort();
+    const entries = assertArray<RawXrefSymbolEntry>(raw);
+    return [
+      ...new Set(entries.map((r) => r.id).filter((id) => id && !id.startsWith('LRG_'))),
+    ].sort();
   }
 
   /**
@@ -857,15 +985,140 @@ export class EnsemblService {
   async getReferenceRegions(species: string, ctx: Context): Promise<Set<string>> {
     const cached = this.referenceRegions.get(species);
     if (cached) return cached;
-    const raw = await this.fetchWithRetry<RawAssemblyInfo>(
-      `/info/assembly/${encodeURIComponent(species)}`,
-      ctx,
-    );
+    const raw = assertPlainObject(
+      await this.fetchWithRetry<unknown>(`/info/assembly/${encodeURIComponent(species)}`, ctx),
+      'assembly_object',
+    ) as RawAssemblyInfo;
     const regions = new Set(
       (raw.top_level_region ?? []).flatMap((region) => (region.name ? [region.name] : [])),
     );
     if (regions.size > 0) this.referenceRegions.set(species, regions);
     return regions;
+  }
+
+  private setRegionInfoCache(species: string, regionName: string, info: RegionInfo): void {
+    const key = `${species.toLowerCase()}\u0000${regionName}`;
+    if (this.regionInfo.has(key)) {
+      this.regionInfo.delete(key);
+    } else if (this.regionInfo.size >= REGION_INFO_CACHE_MAX) {
+      const oldest = this.regionInfo.keys().next().value;
+      if (oldest !== undefined) this.regionInfo.delete(oldest);
+    }
+    this.regionInfo.set(key, info);
+  }
+
+  /**
+   * Length and optional assembly name for one sequence region from
+   * `/info/assembly/:species/:region`, cached per `(species, regionName)` up to
+   * {@link REGION_INFO_CACHE_MAX} entries (LRU). Bounded by {@link REGION_INFO_TIMEOUT_MS}
+   * (capped by the call's remaining deadline) with no retries so an `/info/assembly` outage
+   * never starves primary calls. Logs a warning, caches nothing, and returns `undefined` on
+   * non-cancellation failures or malformed bodies; caller cancellation always propagates.
+   */
+  async getRegionInfo(
+    species: string,
+    regionName: string,
+    ctx: Context,
+  ): Promise<RegionInfo | undefined> {
+    ctx.signal.throwIfAborted();
+    const key = `${species.toLowerCase()}\u0000${regionName}`;
+    const cached = this.regionInfo.get(key);
+    if (cached) {
+      this.regionInfo.delete(key);
+      this.regionInfo.set(key, cached);
+      return cached;
+    }
+
+    const callStart = this.callStarts.get(ctx) ?? Date.now();
+    this.callStarts.set(ctx, callStart);
+    const budget = Math.min(
+      REGION_INFO_TIMEOUT_MS,
+      callStart + ENSEMBL_CALL_DEADLINE_MS - Date.now(),
+    );
+    if (budget <= 0) {
+      ctx.log.warning('Region info lookup skipped: call deadline exhausted', {
+        species,
+        region: regionName,
+      });
+      return undefined;
+    }
+
+    const path = `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(regionName)}`;
+    try {
+      const raw = await withRetry(
+        (attempt) => this.fetchJson<unknown>(path, ctx, undefined, attempt),
+        {
+          operation: 'Ensembl region info lookup',
+          signal: ctx.signal,
+          deadlineMs: budget,
+          maxRetries: 0,
+        },
+      );
+      const info = parseRegionInfo(raw);
+      if (!info) {
+        ctx.log.warning('Region info lookup returned unexpected shape', {
+          species,
+          region: regionName,
+        });
+        return undefined;
+      }
+      this.setRegionInfoCache(species, regionName, info);
+      return info;
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      ctx.log.warning('Region info lookup failed', {
+        species,
+        region: regionName,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
+  }
+
+  /**
+   * Best-effort species lookup for any stable ID (Gene, Transcript, Translation, Exon)
+   * via `/lookup/id/:id`, bounded by {@link REGION_INFO_TIMEOUT_MS} (capped by the call's
+   * remaining deadline) with no retries. Used for optional flank-padding checks so a slow
+   * or failing lookup never starves the primary sequence call. Non-cancellation failures
+   * log a warning and return `undefined`; caller cancellation propagates immediately.
+   */
+  async lookupSpeciesById(id: string, ctx: Context): Promise<string | undefined> {
+    ctx.signal.throwIfAborted();
+    const callStart = this.callStarts.get(ctx) ?? Date.now();
+    this.callStarts.set(ctx, callStart);
+    const budget = Math.min(
+      REGION_INFO_TIMEOUT_MS,
+      callStart + ENSEMBL_CALL_DEADLINE_MS - Date.now(),
+    );
+    if (budget <= 0) {
+      ctx.log.warning('Species lookup skipped: call deadline exhausted', { id });
+      return undefined;
+    }
+
+    const path = `/lookup/id/${encodeURIComponent(unversioned(id))}`;
+    try {
+      const raw = await withRetry(
+        (attempt) => this.fetchJson<unknown>(path, ctx, undefined, attempt),
+        {
+          operation: 'Ensembl species lookup by ID',
+          signal: ctx.signal,
+          deadlineMs: budget,
+          maxRetries: 0,
+        },
+      );
+      if (isPlainObject(raw) && typeof raw.species === 'string' && raw.species.length > 0) {
+        return raw.species;
+      }
+      ctx.log.warning('Species lookup returned unexpected shape', { id });
+      return undefined;
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      ctx.log.warning('Species lookup for flank-padding check failed', {
+        id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
   }
 
   /**
@@ -875,8 +1128,10 @@ export class EnsemblService {
    * C. elegans (a different one between calls), or no region at all. `/info/assembly`
    * resolves a name as the sequence and overlap endpoints do; the region it lands on is
    * the mitochondrion when one of its synonyms names one. A verdict is kept for the
-   * process lifetime. A failing name also carries the species' mitochondrion when one of
-   * its reference regions is recognizably named so — a lookup that degrades to no name.
+   * process lifetime, and a resolving response seeds the {@link getRegionInfo} cache from
+   * the `length` and `assembly_name` already present. A failing name also carries the
+   * species' mitochondrion when one of its reference regions is recognizably named so —
+   * a lookup that degrades to no name.
    */
   async checkMitochondrionAlias(
     species: string,
@@ -886,16 +1141,25 @@ export class EnsemblService {
     const key = `${species}\u0000${name}`;
     let resolves = this.mitochondrionAliases.get(key);
     if (resolves === undefined) {
-      resolves = await this.fetchWithRetry<RawRegionInfo>(
-        `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(name)}?synonyms=1`,
-        ctx,
-      ).then(
-        (raw) => (raw.synonyms ?? []).some((s) => MITOCHONDRION_NAME.test(s.name ?? '')),
-        (err: unknown) => {
-          if (err instanceof McpError && NO_SLICE.test(err.message)) return false;
+      try {
+        const raw = assertRegionSynonyms(
+          await this.fetchWithRetry<unknown>(
+            `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(name)}?synonyms=1`,
+            ctx,
+          ),
+        );
+        resolves = (raw.synonyms ?? []).some((s) => MITOCHONDRION_NAME.test(s?.name ?? ''));
+        if (resolves) {
+          const info = parseRegionInfo(raw);
+          if (info) this.setRegionInfoCache(species, name, info);
+        }
+      } catch (err) {
+        if (err instanceof McpError && NO_SLICE.test(err.message)) {
+          resolves = false;
+        } else {
           throw err;
-        },
-      );
+        }
+      }
       this.mitochondrionAliases.set(key, resolves);
     }
     if (resolves) return { resolves };
@@ -1040,7 +1304,9 @@ export class EnsemblService {
     ctx: Context,
   ): Promise<{ kind: 'transcript'; transcript: TranscriptRecord } | OtherObject> {
     const path = `/lookup/id/${encodeURIComponent(unversioned(id))}`;
-    const raw = await this.fetchWithRetry<RawTranscriptRecord>(path, ctx);
+    const raw = assertLookupRecord<RawTranscriptRecord>(
+      await this.fetchWithRetry<unknown>(path, ctx),
+    );
     return (
       otherObject(raw, 'Transcript') ?? { kind: 'transcript', transcript: normalizeTranscript(raw) }
     );
@@ -1063,7 +1329,7 @@ export class EnsemblService {
       if (expand3prime > 0) params.push(`expand_3prime=${expand3prime}`);
     }
     const path = `/sequence/id/${encodeURIComponent(unversioned(id))}?${params.join('&')}`;
-    const raw = await this.fetchWithRetry<RawSequenceRecord>(path, ctx);
+    const raw = assertSequenceRecord(await this.fetchWithRetry<unknown>(path, ctx));
     return normalizeSequence(raw, type);
   }
 
@@ -1079,7 +1345,7 @@ export class EnsemblService {
     if (expand5prime > 0) params.push(`expand_5prime=${expand5prime}`);
     if (expand3prime > 0) params.push(`expand_3prime=${expand3prime}`);
     if (params.length > 0) path += `?${params.join('&')}`;
-    const raw = await this.fetchWithRetry<RawSequenceRecord>(path, ctx);
+    const raw = assertSequenceRecord(await this.fetchWithRetry<unknown>(path, ctx));
     return normalizeSequence(raw, 'genomic');
   }
 
@@ -1095,8 +1361,7 @@ export class EnsemblService {
     const featureParams = features.map((f) => `feature=${encodeURIComponent(f)}`).join('&');
     let path = `/overlap/region/${encodeURIComponent(species)}/${encodeURIComponent(region)}?${featureParams}`;
     if (biotype) path += `&biotype=${encodeURIComponent(biotype)}`;
-    const raw = await this.fetchWithRetry<RawOverlapFeature[]>(path, ctx);
-    if (!Array.isArray(raw)) return [];
+    const raw = assertArray<RawOverlapFeature>(await this.fetchWithRetry<unknown>(path, ctx));
     return raw.map(normalizeOverlapFeature);
   }
 
@@ -1109,10 +1374,10 @@ export class EnsemblService {
   async getDefaultAssemblyName(species: string, ctx: Context): Promise<string> {
     const cached = this.defaultAssemblies.get(species);
     if (cached) return cached;
-    const raw = await this.fetchWithRetry<RawAssemblyInfo>(
-      `/info/assembly/${encodeURIComponent(species)}`,
-      ctx,
-    );
+    const raw = assertPlainObject(
+      await this.fetchWithRetry<unknown>(`/info/assembly/${encodeURIComponent(species)}`, ctx),
+      'assembly_object',
+    ) as RawAssemblyInfo;
     const name = raw.default_coord_system_version;
     if (!name) {
       throw serviceUnavailable('Ensembl assembly info carried no default_coord_system_version.', {
@@ -1127,8 +1392,7 @@ export class EnsemblService {
 
   async predictVariantHgvs(notation: string, species: string, ctx: Context): Promise<VepRecord[]> {
     const path = `/vep/${encodeURIComponent(species)}/hgvs/${encodeURIComponent(notation)}?hgvs=1&canonical=1&mane=1`;
-    const raw = await this.fetchWithRetry<RawVepRecord[]>(path, ctx);
-    if (!Array.isArray(raw)) return [];
+    const raw = assertArray<RawVepRecord>(await this.fetchWithRetry<unknown>(path, ctx));
     return raw.map(normalizeVep);
   }
 
@@ -1143,19 +1407,37 @@ export class EnsemblService {
   ): Promise<VepRecord[]> {
     const regionAllele = `${encodeURIComponent(`${chr}:${start}:${end}:${strand}`)}/${encodeURIComponent(allele)}`;
     const path = `/vep/${encodeURIComponent(species)}/region/${regionAllele}?hgvs=1&canonical=1&mane=1`;
-    const raw = await this.fetchWithRetry<RawVepRecord[]>(path, ctx);
-    if (!Array.isArray(raw)) return [];
+    const raw = assertArray<RawVepRecord>(await this.fetchWithRetry<unknown>(path, ctx));
     return raw.map(normalizeVep);
   }
 
   async predictVariantId(id: string, species: string, ctx: Context): Promise<VepRecord[]> {
     const path = `/vep/${encodeURIComponent(species)}/id/${encodeURIComponent(id)}?hgvs=1&canonical=1&mane=1`;
-    const raw = await this.fetchWithRetry<RawVepRecord[]>(path, ctx);
-    if (!Array.isArray(raw)) return [];
+    const raw = assertArray<RawVepRecord>(await this.fetchWithRetry<unknown>(path, ctx));
     return raw.map(normalizeVep);
   }
 
   // --- Homology ---
+
+  /** One `POST /lookup/id` batch populating `names` with every non-empty `display_name`. */
+  private async fetchDisplayNamesBatch(
+    ids: string[],
+    ctx: Context,
+    attempt: RetryAttempt,
+    names: Map<string, string>,
+  ): Promise<void> {
+    const raw = assertPlainObject(
+      await this.fetchJson<unknown>('/lookup/id', ctx, { method: 'POST', body: { ids } }, attempt),
+      'lookup_map',
+    );
+    attempt.signal.throwIfAborted();
+    for (const id of ids) {
+      const record = Object.hasOwn(raw, id) ? raw[id] : null;
+      if (isPlainObject(record) && typeof record.display_name === 'string' && record.display_name) {
+        names.set(id, record.display_name);
+      }
+    }
+  }
 
   /**
    * Best-effort names for returned homologs: {@link SYMBOL_LOOKUP_CHUNK} IDs a request,
@@ -1184,19 +1466,7 @@ export class EnsemblService {
           );
           const worker = async () => {
             for (let chunk = pending.shift(); chunk !== undefined; chunk = pending.shift()) {
-              const raw = await this.fetchJson<Record<string, RawGeneRecord | null>>(
-                '/lookup/id',
-                ctx,
-                { method: 'POST', body: { ids: chunk } },
-                attempt,
-              );
-              attempt.signal.throwIfAborted();
-              for (const id of chunk) {
-                const record = Object.hasOwn(raw, id) ? raw[id] : null;
-                if (typeof record?.display_name === 'string' && record.display_name) {
-                  names.set(id, record.display_name);
-                }
-              }
+              await this.fetchDisplayNamesBatch(chunk, ctx, attempt, names);
             }
           };
           // Every worker settles before the attempt does, so no request outlives the lookup.
@@ -1260,8 +1530,7 @@ export class EnsemblService {
   private readPanHomologySpecies(ctx: Context): PanHomologyLoad {
     const stop = new AbortController();
     const species = withRetry(
-      (attempt) =>
-        this.fetchJson<RawSpeciesSet[]>(PAN_HOMOLOGY_SPECIES_PATH, ctx, undefined, attempt),
+      (attempt) => this.fetchJson<unknown>(PAN_HOMOLOGY_SPECIES_PATH, ctx, undefined, attempt),
       {
         operation: 'Ensembl pan-taxonomic species read',
         baseDelayMs: 1000,
@@ -1270,8 +1539,9 @@ export class EnsemblService {
       },
     )
       .then((raw) => {
+        const sets = assertArray<RawSpeciesSet>(raw);
         const members = new Set<string>();
-        for (const set of Array.isArray(raw) ? raw : []) {
+        for (const set of sets) {
           for (const name of set?.species_set ?? []) {
             if (typeof name === 'string') members.add(name.toLowerCase());
           }
@@ -1308,7 +1578,9 @@ export class EnsemblService {
       ? `${path}&sequence=none&target_species=${encodeURIComponent(targetSpecies)}`
       : `${path}&sequence=none`;
     try {
-      return { raw: await this.fetchWithRetry<RawHomologyResponse>(query, ctx) };
+      return {
+        raw: assertHomologyResponse(await this.fetchWithRetry<unknown>(query, ctx)),
+      };
     } catch (err) {
       if (!targetSpecies || !(err instanceof McpError) || !err.message.startsWith(GENOMEDB_MISS)) {
         throw err;
@@ -1339,12 +1611,56 @@ export class EnsemblService {
         );
       }
       return {
-        raw: await this.fetchWithRetry<RawHomologyResponse>(`${query}&compara=pan_homology`, ctx),
+        raw: assertHomologyResponse(
+          await this.fetchWithRetry<unknown>(`${query}&compara=pan_homology`, ctx),
+        ),
         comparison: 'pan_homology',
       };
     }
   }
 
+  /**
+   * One best-effort `POST /lookup/id` to attach current gene display names to ambiguous
+   * homology candidates. Non-cancellation failures degrade to bare IDs; cancellation aborts.
+   */
+  private async lookupCandidateDisplayNames(
+    ids: string[],
+    ctx: Context,
+  ): Promise<Map<string, string>> {
+    ctx.signal.throwIfAborted();
+    const names = new Map<string, string>();
+    if (!ids.length) return names;
+    const callStart = this.callStarts.get(ctx) ?? Date.now();
+    const budget = Math.min(
+      SYMBOL_LOOKUP_BUDGET_MS,
+      callStart + ENSEMBL_CALL_DEADLINE_MS - Date.now(),
+    );
+    if (budget <= 0) return names;
+    try {
+      await withRetry((attempt) => this.fetchDisplayNamesBatch(ids, ctx, attempt, names), {
+        operation: 'Ensembl homology candidate name lookup',
+        signal: ctx.signal,
+        deadlineMs: budget,
+        maxRetries: 0,
+      });
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      ctx.log.debug('Homology candidate name lookup failed', {
+        requested: ids.length,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return names;
+  }
+
+  /**
+   * Resolves homologs by gene symbol. When `/homology/symbol` returns several distinct
+   * source genes (e.g. a current symbol shared as another gene's synonym, or an ambiguous
+   * alias), runs one `GET /lookup/symbol/{species}/{symbol}` to pick the current gene; if
+   * that misses or names a gene absent from the homology response, enriches candidate
+   * display names via one best-effort `POST /lookup/id` and throws `ValidationError`
+   * (`data: { reason: 'ambiguous_symbol', candidates }`) in sorted ID order.
+   */
   async getHomologyBySymbol(
     symbol: string,
     species: string,
@@ -1358,7 +1674,57 @@ export class EnsemblService {
       targetSpecies,
       ctx,
     );
-    return { ...normalizeHomology(raw, symbol), ...(comparison && { comparison }) };
+
+    const byId = new Map<string, RawHomologyDataEntry>();
+    for (const entry of raw.data ?? []) {
+      if (!entry?.id) continue;
+      const existing = byId.get(entry.id);
+      if (existing) {
+        existing.homologies = [...(existing.homologies ?? []), ...(entry.homologies ?? [])];
+      } else {
+        byId.set(entry.id, {
+          id: entry.id,
+          ...(entry.homologies && { homologies: [...entry.homologies] }),
+        });
+      }
+    }
+
+    if (byId.size <= 1) {
+      const only = byId.values().next().value;
+      return { ...normalizeHomologyEntry(only), ...(comparison && { comparison }) };
+    }
+
+    const lookupPath = `/lookup/symbol/${encodeURIComponent(species)}/${encodeURIComponent(symbol)}`;
+    let resolvedId: string | undefined;
+    try {
+      const lookup = assertLookupRecord<RawGeneRecord>(
+        await this.fetchWithRetry<unknown>(lookupPath, ctx),
+      );
+      resolvedId = lookup.id;
+    } catch (err) {
+      if (!isDirectSymbolMiss(err)) throw err;
+    }
+
+    if (resolvedId && byId.has(resolvedId)) {
+      return {
+        ...normalizeHomologyEntry(byId.get(resolvedId)),
+        ...(comparison && { comparison }),
+      };
+    }
+
+    const candidateIds = [...byId.keys()].sort();
+    const names = await this.lookupCandidateDisplayNames(candidateIds, ctx);
+    const candidates: HomologyAmbiguousCandidate[] = candidateIds.map((id) => {
+      const displayName = names.get(id);
+      return displayName ? { id, displayName } : { id };
+    });
+    const listed = candidates
+      .map((c) => (c.displayName ? `${c.displayName} (${c.id})` : c.id))
+      .join(', ');
+    throw validationError(
+      `Gene symbol "${symbol}" matches ${candidates.length} genes in ${species}: ${listed}. Retry with id set to the intended Ensembl gene ID.`,
+      { reason: 'ambiguous_symbol', candidates },
+    );
   }
 
   async getHomologyById(
@@ -1398,8 +1764,7 @@ export class EnsemblService {
     if (dbname) params.set('external_db', dbname);
     if (allLevels) params.set('all_levels', '1');
     if (params.size) path += `?${params}`;
-    const raw = await this.fetchWithRetry<RawXrefEntry[]>(path, ctx);
-    if (!Array.isArray(raw)) return [];
+    const raw = assertArray<RawXrefEntry>(await this.fetchWithRetry<unknown>(path, ctx));
     return raw.map(normalizeXref);
   }
 
@@ -1408,7 +1773,7 @@ export class EnsemblService {
   async listSpecies(division: string | undefined, ctx: Context): Promise<SpeciesInfo[]> {
     let path = '/info/species';
     if (division) path += `?division=${encodeURIComponent(division)}`;
-    const raw = await this.fetchWithRetry<RawSpeciesResponse>(path, ctx);
+    const raw = assertSpeciesResponse(await this.fetchWithRetry<unknown>(path, ctx));
     return normalizeSpecies(raw);
   }
 }

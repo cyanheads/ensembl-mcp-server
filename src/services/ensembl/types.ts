@@ -22,7 +22,7 @@ export type RawGeneRecord = {
   assembly_name?: string;
   Transcript?: RawTranscriptSummary[];
   is_canonical?: number;
-  version?: number;
+  version?: number | null;
   object_type?: string;
   logic_name?: string;
   db_type?: string;
@@ -41,6 +41,7 @@ export type RawTranscriptSummary = {
   length?: number;
   Parent?: string;
   object_type?: string;
+  version?: number | null;
 };
 
 export type RawTranscriptRecord = {
@@ -60,7 +61,7 @@ export type RawTranscriptRecord = {
   object_type?: string;
   db_type?: string;
   source?: string;
-  version?: number;
+  version?: number | null;
 };
 
 /**
@@ -78,8 +79,8 @@ export type RawSequenceRecord = {
   id: string;
   seq: string;
   molecule?: string;
-  desc?: string;
-  version?: number;
+  desc?: string | null;
+  version?: number | null;
   query?: string;
 };
 
@@ -117,10 +118,12 @@ export type RawAssemblyInfo = {
 };
 
 /**
- * `/info/assembly/:species/:region?synonyms=1` — only the field read here: the other
- * names of the sequence region Ensembl resolved the requested name to.
+ * `/info/assembly/:species/:region` (with or without `?synonyms=1`) — region
+ * length, assembly name, and synonym names resolved by Ensembl.
  */
 export type RawRegionInfo = {
+  assembly_name?: string;
+  length?: number;
   synonyms?: Array<{ dbname?: string; name?: string }>;
 };
 
@@ -228,6 +231,7 @@ export type RawSpeciesInfo = {
   aliases?: string[];
   accession?: string;
   strain?: string;
+  release?: number | null;
 };
 
 export type RawSpeciesResponse = {
@@ -244,6 +248,7 @@ export type EnsemblErrorEnvelope = {
 
 export type GeneRecord = {
   id: string;
+  version?: number;
   canonicalTranscript?: string;
   parentGeneId?: string;
   species?: string;
@@ -277,8 +282,23 @@ export type AliasResolution =
 export type MitochondrionAliasCheck =
   { resolves: true } | { resolves: false; mitochondrion?: string };
 
+/**
+ * Length and assembly name of one sequence region from `/info/assembly/:species/:region`.
+ */
+export type RegionInfo = {
+  length: number;
+  assemblyName?: string;
+};
+
+/** One candidate source gene returned when a homology symbol lookup is ambiguous. */
+export type HomologyAmbiguousCandidate = {
+  id: string;
+  displayName?: string;
+};
+
 export type TranscriptSummary = {
   id: string;
+  version?: number;
   maneSelect?: string;
   displayName?: string;
   biotype?: string;
@@ -291,6 +311,7 @@ export type TranscriptSummary = {
 
 export type TranscriptRecord = {
   id: string;
+  version?: number;
   parentGeneId?: string;
   displayName?: string;
   biotype?: string;
@@ -317,6 +338,7 @@ export type OtherObject = {
 
 export type SequenceRecord = {
   id: string;
+  version?: number;
   type: string;
   seq: string;
   length: number;
@@ -445,4 +467,5 @@ export type SpeciesInfo = {
   taxonId?: string;
   assembly?: string;
   division?: string;
+  release?: number;
 };

@@ -1,8 +1,9 @@
 /**
- * @fileoverview The genomic region grammar shared by ensembl_get_sequence and
- * ensembl_query_region — `[species:]chr:start(-|..)end[:strand]` — with the checks
- * both tools run before a request: coordinate order, and the `M`/`chrM` spellings of
- * the mitochondrion, which Ensembl resolves correctly in some species only.
+ * @fileoverview The genomic region grammar shared by ensembl_get_sequence,
+ * ensembl_query_region, and ensembl_predict_variant — `[species:]chr:start(-|..)end[:strand]`
+ * — with pre-request checks (coordinate order, zero end, `M`/`chrM` mitochondrion aliases),
+ * linear-time digit-string comparison, Ensembl coordinate-descriptor parsing, and shared
+ * clipping/padding disclosure notices.
  * @module mcp-server/tools/region-grammar
  */
 
@@ -36,7 +37,22 @@ export interface ParsedRegion {
   start: string;
 }
 
+const SIGNED_INT = /^-?\d+$/;
+
 const stripLeadingZeros = (digits: string) => digits.replace(/^0+(?=\d)/, '');
+
+/**
+ * Compares two non-negative integer digit strings numerically (`-1`, `0`, or `1`),
+ * staying exact past `Number.MAX_SAFE_INTEGER` and linear in the input where BigInt
+ * parsing is not.
+ */
+export function compareDigitStrings(a: string, b: string): -1 | 0 | 1 {
+  const left = stripLeadingZeros(a);
+  const right = stripLeadingZeros(b);
+  if (left.length !== right.length) return left.length < right.length ? -1 : 1;
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
 
 /** Parses `[species:]chr:start(-|..)end[:strand]`; `undefined` when the text is not that form. */
 export function parseRegion(text: string): ParsedRegion | undefined {
@@ -52,18 +68,133 @@ export function parseRegion(text: string): ParsedRegion | undefined {
   };
 }
 
-/**
- * True when start is past end. Compares the digit strings (length, then lexically),
- * which stays exact past double precision and linear in the input where BigInt
- * parsing is not.
- */
+/** True when start is past end. */
 export function isReversed({ start, end }: ParsedRegion): boolean {
-  return start.length > end.length || (start.length === end.length && start > end);
+  return compareDigitStrings(start, end) > 0;
 }
 
 /** Rejection text for a region whose start is past its end. */
 export function reversedMessage(text: string, { start, end }: ParsedRegion): string {
   return `Region ${text} is reversed: start ${start} is greater than its end ${end}.`;
+}
+
+/** True when a parsed region has an end coordinate of 0 (including leading-zero forms like `00`). */
+export function isZeroEnd({ end }: ParsedRegion): boolean {
+  return stripLeadingZeros(end) === '0';
+}
+
+/** Rejection text for a region whose end coordinate is 0. */
+export function zeroEndMessage(text: string): string {
+  return `Region ${text} has an end coordinate of 0: Ensembl genomic coordinates are 1-based and end must be at least 1.`;
+}
+
+/** Parsed `<coordSystem>:<assembly>:<name>:<start>:<end>:<strand>` Ensembl coordinate descriptor. */
+export interface EnsemblCoordDesc {
+  assemblyName: string;
+  end: number;
+  name: string;
+  start: number;
+  strand: -1 | 0 | 1;
+}
+
+/**
+ * Parses an Ensembl coordinate descriptor (`<coordSystem>:<assembly>:<name>:<start>:<end>:<strand>`)
+ * from `/sequence/region` `id` or `/sequence/id` `desc`. Parses the trailing numeric fields from the
+ * right so negative `<start>` coordinates (e.g. `chromosome:GRCh38:MT:-423:647:1`) and any colons
+ * inside `<name>` stay intact, in linear time. Returns `undefined` when the string is not that form.
+ */
+export function parseEnsemblCoordDesc(raw: string): EnsemblCoordDesc | undefined {
+  const iStrand = raw.lastIndexOf(':');
+  if (iStrand <= 0) return undefined;
+  const strandRaw = raw.slice(iStrand + 1);
+  const strand =
+    strandRaw === '1' ? 1 : strandRaw === '-1' ? -1 : strandRaw === '0' ? 0 : undefined;
+  if (strand === undefined) return undefined;
+
+  const iEnd = raw.lastIndexOf(':', iStrand - 1);
+  if (iEnd <= 0) return undefined;
+  const endRaw = raw.slice(iEnd + 1, iStrand);
+  if (!SIGNED_INT.test(endRaw)) return undefined;
+  const end = Number(endRaw);
+  if (!Number.isSafeInteger(end)) return undefined;
+
+  const iStart = raw.lastIndexOf(':', iEnd - 1);
+  if (iStart <= 0) return undefined;
+  const startRaw = raw.slice(iStart + 1, iEnd);
+  if (!SIGNED_INT.test(startRaw)) return undefined;
+  const start = Number(startRaw);
+  if (!Number.isSafeInteger(start)) return undefined;
+
+  const prefix = raw.slice(0, iStart);
+  const c1 = prefix.indexOf(':');
+  if (c1 <= 0) return undefined;
+  const c2 = prefix.indexOf(':', c1 + 1);
+  if (c2 <= c1 + 1) return undefined;
+
+  const assemblyName = prefix.slice(c1 + 1, c2);
+  const name = prefix.slice(c2 + 1);
+  if (!name) return undefined;
+
+  return { assemblyName, name, start, end, strand };
+}
+
+/** Inputs for {@link clippedRegionNotice}. */
+export interface ClippedRegionNoticeInput {
+  /** Chromosome or sequence region name to display (e.g. `MT`). */
+  chromosome: string;
+  /** Effective 1-based end coordinate served by Ensembl. */
+  effectiveEnd: string | number;
+  /** Effective 1-based start coordinate served by Ensembl. */
+  effectiveStart: string | number;
+  /** Total length of the sequence region in bases, when known (expected when end-clipped). */
+  regionLength?: number;
+  /** Requested end coordinate (digit string or number). */
+  requestedEnd: string | number;
+  /** Requested start coordinate (digit string or number). */
+  requestedStart: string | number;
+}
+
+/**
+ * Shared notice disclosing that Ensembl clipped a requested region to existing 1-based
+ * coordinates, naming both intervals and the region length when known.
+ */
+export function clippedRegionNotice(input: ClippedRegionNoticeInput): string {
+  const reqInterval = `${input.chromosome}:${input.requestedStart}-${input.requestedEnd}`;
+  const effInterval = `${input.chromosome}:${input.effectiveStart}-${input.effectiveEnd}`;
+  const lengthClause =
+    input.regionLength !== undefined
+      ? ` (${input.chromosome} length is ${input.regionLength.toLocaleString('en-US')} bp)`
+      : '';
+  return `Ensembl clipped requested region ${reqInterval} to ${effInterval} using 1-based coordinates${lengthClause}.`;
+}
+
+/** Inputs for {@link flankPaddingNotice}. */
+export interface FlankPaddingNoticeInput {
+  /** Chromosome or sequence region name from Ensembl's coordinate descriptor (e.g. `MT`). */
+  chromosome: string;
+  /** Number of leading `N` bases padded past the start of the returned sequence (0 when none). */
+  leadingN: number;
+  /** Total length of the sequence region in bases, when known (e.g. when padding past the high end). */
+  regionLength?: number;
+  /** Number of trailing `N` bases padded past the end of the returned sequence (0 when none). */
+  trailingN: number;
+}
+
+/**
+ * Shared notice disclosing how many returned sequence bases are `N` padding added by flank
+ * expansion past the bounds of the sequence region. Returns `undefined` when both counts are 0.
+ */
+export function flankPaddingNotice(input: FlankPaddingNoticeInput): string | undefined {
+  const parts: string[] = [];
+  if (input.leadingN > 0) parts.push(`${input.leadingN.toLocaleString('en-US')} leading N`);
+  if (input.trailingN > 0) parts.push(`${input.trailingN.toLocaleString('en-US')} trailing N`);
+  if (parts.length === 0) return undefined;
+  const total = input.leadingN + input.trailingN;
+  const lengthClause =
+    input.regionLength !== undefined
+      ? ` (${input.chromosome} length is ${input.regionLength.toLocaleString('en-US')} bp)`
+      : '';
+  return `Flank expansion extended past the bounds of ${input.chromosome}${lengthClause}: ${total.toLocaleString('en-US')} returned ${total === 1 ? 'base is' : 'bases are'} N padding (${parts.join(' and ')}), included in length.`;
 }
 
 /**
@@ -87,14 +218,19 @@ export function leadingChromosome(region: string): string {
   return colon === -1 ? region : region.slice(0, colon);
 }
 
-/** True for `M` and `chrM` in any case, which Ensembl can resolve to the wrong sequence region. */
+/**
+ * True for `M` and `chrM` in any case, which Ensembl can resolve to the wrong sequence region.
+ * Shared by `ensembl_get_sequence`, `ensembl_query_region`, and `ensembl_predict_variant`.
+ */
 export function isMitochondrionAlias(chromosome: string): boolean {
   return MITOCHONDRION_ALIAS.test(chromosome);
 }
 
 /**
- * Rejection text for a region (no species prefix) whose `M`/`chrM` chromosome Ensembl
- * does not resolve to the species' mitochondrion, naming the mitochondrion when known.
+ * Rejection text for a region or region+allele input (no species prefix) whose `M`/`chrM`
+ * chromosome Ensembl does not resolve to the species' mitochondrion, naming the mitochondrion
+ * when known. Shared by `ensembl_get_sequence`, `ensembl_query_region`, and
+ * `ensembl_predict_variant`.
  */
 export function mitochondrionMessage(
   region: string,
