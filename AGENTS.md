@@ -237,7 +237,8 @@ src/
       ensembl-service.ts                # Ensembl REST client, rate-limit retry, error normalization
       types.ts                          # Ensembl API response shapes
   mcp-server/
-    tools/region-grammar.ts             # Region grammar + pre-request checks shared by both region tools
+    retired-id.ts                       # Stable-ID retirement wording (message, recovery, error data) shared by the tools and resources
+    tools/region-grammar.ts             # Region grammar + pre-request checks shared by the three region inputs; resolves assembly names
     tools/paging.ts                     # Offset paging (pageOf, pastEndNotice) and shared PAGE_CAP/clamp helpers (list, region, homology, xrefs)
     tools/definitions/
       list-species.tool.ts              # ensembl_list_species
@@ -253,6 +254,11 @@ src/
       species.resource.ts               # ensembl://species, ensembl://species/{division}
     prompts/definitions/
       gene-dossier.prompt.ts            # ensembl_gene_dossier workflow prompt
+tests/
+  helpers/
+    archive-entries.ts                  # POST /archive/id records for a retired gene and transcript
+    external-dbs.ts                     # /info/external_dbs rows as Ensembl answers them, for the xref dbname tests
+    read-markdown.ts                    # Reads a tool result's content[] markdown
 ```
 
 ---
