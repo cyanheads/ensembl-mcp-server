@@ -5,11 +5,14 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retired-id.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
-import type { OtherObject } from '@/services/ensembl/types.js';
 
-/** Where to read what `id` names, by the type Ensembl holds it as; none for a type nothing here reads. */
-function readInstead(id: string, { objectType, parentId }: OtherObject): string | undefined {
+/**
+ * Where to read what `id` names, by the type Ensembl holds it as; none for a transcript, which
+ * this resource reads, or a type nothing here reads.
+ */
+function readInstead(id: string, objectType: string, parentId?: string): string | undefined {
   switch (objectType) {
     case 'Gene':
       return `Read the gene with ensembl://gene/${id}; its transcripts list names the transcript IDs this resource reads.`;
@@ -39,7 +42,7 @@ export const ensemblTranscriptResource = resource('ensembl://transcript/{id}', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The transcript stable ID was not found in Ensembl.',
+      when: "The transcript stable ID was not found in Ensembl. For an ID Ensembl retired, the message and data.retired name the last release that held it, its last version, and the replacements Ensembl's archive records; data.retired also names its object type, and for an ID other than a transcript the recovery says where its replacement is read.",
       recovery:
         'Check the ID for typos: a version suffix is already dropped from an ENS… or LRG ID, so one still not found is mistyped or retired. Use canonicalTranscript from ensembl_lookup_gene or expand_transcripts=true for all transcript IDs.',
     },
@@ -58,19 +61,27 @@ export const ensemblTranscriptResource = resource('ensembl://transcript/{id}', {
 
     const found = await service.lookupTranscript(params.id, ctx).catch((err: unknown) => {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        throw ctx.fail(
-          'not_found',
-          `Transcript ${params.id} not found in Ensembl.`,
-          { ...ctx.recoveryFor('not_found') },
-          { cause: err },
-        );
+        const retired = retiredIdOf(err);
+        throw retired
+          ? ctx.fail(
+              'not_found',
+              retiredIdMessage(params.id, retired),
+              retiredIdData(retired, readInstead),
+              { cause: err },
+            )
+          : ctx.fail(
+              'not_found',
+              `Transcript ${params.id} not found in Ensembl.`,
+              { ...ctx.recoveryFor('not_found') },
+              { cause: err },
+            );
       }
       throw err;
     });
     if (found.kind === 'transcript') return found.transcript;
 
     const { objectType, parentId } = found;
-    const hint = readInstead(params.id, found);
+    const hint = readInstead(params.id, objectType, parentId);
     throw ctx.fail(
       'wrong_object_type',
       `${params.id} is not a transcript: its Ensembl object_type is ${objectType}.${parentId ? ` Its parent is ${parentId}.` : ''}`,

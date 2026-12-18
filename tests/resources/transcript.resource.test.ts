@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ensemblTranscriptResource } from '@/mcp-server/resources/definitions/transcript.resource.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { TranscriptRecord } from '@/services/ensembl/types.js';
+import { RETIRED_GENE, RETIRED_TRANSCRIPT } from '../helpers/archive-entries.js';
 
 const mockLookupTranscript = vi.fn();
 
@@ -233,8 +234,14 @@ const LOOKUP_ID = new Map<string, Record<string, unknown>>([
 ]);
 
 /** Reads `id` through the real service over a `/lookup/id` fake, recording every request URL. */
-async function readUpstream(id: string) {
+async function readUpstream(id: string, archive: unknown[] | null = null) {
   const http = createFetchMock([
+    {
+      // The archive a miss reads: `archive`, or null when it knows none of the IDs.
+      method: 'POST',
+      match: 'https://rest.ensembl.org/archive/id',
+      respond: () => Response.json(archive),
+    },
     {
       match: /^https:\/\/rest\.ensembl\.org\/lookup\/id\//,
       respond: (request) => {
@@ -336,13 +343,67 @@ describe('ensemblTranscriptResource object type (issue #63)', () => {
     expect(urls).toEqual(['https://rest.ensembl.org/lookup/id/ENST00000380152']);
   });
 
-  it('still maps an unknown ID to not_found', async () => {
+  it('still maps an unknown ID to not_found, after one archive read', async () => {
     const { error, urls } = await readUpstream('ENST99999999999');
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.NotFound,
+      message: 'Transcript ENST99999999999 not found in Ensembl.',
       data: { reason: 'not_found' },
     });
-    expect(urls).toHaveLength(1);
+    expect((error as { data: Record<string, unknown> }).data).not.toHaveProperty('retired');
+    expect(urls).toEqual([
+      'https://rest.ensembl.org/lookup/id/ENST99999999999',
+      'https://rest.ensembl.org/archive/id',
+    ]);
+  });
+
+  it('names the release of a retired transcript and that no replacement is recorded (issue #98)', async () => {
+    const { error } = await readUpstream('ENST00000610542', [RETIRED_TRANSCRIPT]);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message:
+        'ENST00000610542 is retired: last seen in Ensembl release 110 as ENST00000610542.1. Ensembl records no replacement.',
+      data: {
+        reason: 'not_found',
+        retired: { lastRelease: 110, latest: 'ENST00000610542.1', possibleReplacements: [] },
+        recovery: {
+          hint: 'Ensembl records no replacement for this ID. Look the gene up by symbol with ensembl_lookup_gene to find its current stable ID, if it still has one.',
+        },
+      },
+    });
+  });
+
+  it("routes a retired gene ID's replacement to the gene resource, never as a transcript to retry", async () => {
+    const { error } = await readUpstream('ENSG00000238009', [RETIRED_GENE]);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message:
+        'ENSG00000238009 is retired: last seen in Ensembl release 112 as ENSG00000238009.7. Possible replacement: ENSG00000241860 (score 0.99).',
+      data: {
+        reason: 'not_found',
+        retired: { objectType: 'Gene', possibleReplacements: [{ id: 'ENSG00000241860' }] },
+        recovery: {
+          hint: "Ensembl's archive records this ID as object_type Gene, and its ID mapping proposes ENSG00000241860 in its place; confirm it is the intended feature. Read the gene with ensembl://gene/ENSG00000241860; its transcripts list names the transcript IDs this resource reads.",
+        },
+      },
+    });
+  });
+
+  it('names a retired transcript ID its replacement transcript to retry', async () => {
+    const { error } = await readUpstream('ENST00000610542', [
+      {
+        ...RETIRED_TRANSCRIPT,
+        possible_replacement: [{ score: 0.97, stable_id: 'ENST00000000002' }],
+      },
+    ]);
+    expect(error).toMatchObject({
+      data: {
+        retired: { objectType: 'Transcript' },
+        recovery: {
+          hint: "Retry with ENST00000000002, the replacement Ensembl's ID mapping proposes, after confirming it is the intended feature.",
+        },
+      },
+    });
   });
 
   it('declares wrong_object_type as a ValidationError', () => {

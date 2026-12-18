@@ -8,6 +8,12 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import {
+  retiredIdData,
+  retiredIdMessage,
+  retiredIdOf,
+  retiredIdRecovery,
+} from '@/mcp-server/retired-id.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { GeneRecord, OtherObject } from '@/services/ensembl/types.js';
@@ -102,17 +108,44 @@ const SucceededItemSchema = GeneResultSchema.extend({
   query: z.string().describe('The submitted ID or symbol this record resolved from.'),
 });
 
+const RetiredSchema = z.object({
+  objectType: z
+    .string()
+    .describe(
+      'The object type Ensembl recorded the ID as: Gene, Transcript, Translation, or Exon. Its replacements are of the same type.',
+    ),
+  lastRelease: z.number().int().describe('The last Ensembl release that held the ID.'),
+  latest: z
+    .string()
+    .describe(
+      "The ID with the last version Ensembl's archive records (ENSG00000238009.7), in the letter case the ID was submitted in.",
+    ),
+  possibleReplacements: z
+    .array(
+      z
+        .object({
+          id: z.string().describe('A current stable ID proposed in place of the retired one.'),
+          score: z.number().describe("Ensembl's ID-mapping score, 0-1; higher is a closer match."),
+        })
+        .describe('One proposed replacement.'),
+    )
+    .describe("Replacements Ensembl's ID mapping proposes, in its order; empty when none."),
+});
+
 const FailedItemSchema = z.object({
   query: z.string().describe('The submitted ID or symbol.'),
   reason: z
     .enum(['not_found', 'ambiguous', 'wrong_object_type', 'unavailable'])
     .describe(
-      'not_found: nothing matched. ambiguous: the symbol is a synonym of several genes, listed in candidates. wrong_object_type: Ensembl holds the ID as a non-gene, non-transcript object (e.g. Translation or Exon). unavailable: Ensembl did not answer a follow-up lookup (synonym lookup or expanded-batch type check), so whether this item matches is unknown — retry it.',
+      'not_found: nothing matched; an ID Ensembl retired also carries retired. ambiguous: the symbol is a synonym of several genes, listed in candidates. wrong_object_type: Ensembl holds the ID as a non-gene, non-transcript object (e.g. Translation or Exon). unavailable: Ensembl did not answer a follow-up lookup (synonym lookup or expanded-batch type check), so whether this item matches is unknown — retry it.',
     ),
   error: z.string().describe('What went wrong for this item.'),
   recovery: z.string().describe('The next step for this item.'),
   candidates: CandidatesSchema.optional().describe(
     'Every gene the symbol maps to. Present only when reason is ambiguous.',
+  ),
+  retired: RetiredSchema.optional().describe(
+    "Ensembl's archive record for an ID it retired. Present only on a not_found ID the archive marks retired.",
   ),
 });
 
@@ -137,6 +170,14 @@ type FailedItem = z.infer<typeof FailedItemSchema>;
 const UNAVAILABLE_RECOVERY =
   'Ensembl did not answer the synonym lookup for this symbol. Retry the call, or look the symbol up alone with the symbol field.';
 
+/**
+ * Next step for a stable ID that is not found and that Ensembl's archive does not name as
+ * retired. An ID lookup takes no species, so the symbol path's spelling and species advice
+ * does not apply.
+ */
+const ID_NOT_FOUND_RECOVERY =
+  'Check the ID for typos: a version suffix is already dropped from an ENS… or LRG ID, so an ID still not found is mistyped or retired. Look the gene up with the symbol field to get its current stable ID.';
+
 /** Next step for a batch ID that Ensembl omitted from an expanded lookup when the unexpanded type check failed. */
 const EXPANDED_TYPE_CHECK_UNAVAILABLE_RECOVERY =
   'Ensembl omitted this ID from the expanded lookup and the unexpanded type check failed, so whether it is missing or a non-gene/non-transcript ID is unknown. Retry the call, or look the ID up with expand_transcripts set to false.';
@@ -146,8 +187,11 @@ function wrongObjectMessage(id: string, { objectType, parentId }: OtherObject): 
   return `${id} is not a gene or transcript: its Ensembl object_type is ${objectType}.${parentId ? ` Its parent is ${parentId}.` : ''}`;
 }
 
-/** Where to read what `id` names, by the type Ensembl holds it as; undefined falls back to the contract recovery. */
-function wrongObjectHint(id: string, { objectType, parentId }: OtherObject): string | undefined {
+/**
+ * Where to read what `id` names, by the type Ensembl holds it as; undefined for a gene or
+ * transcript, which this tool resolves, and for a type with no route (the contract recovery).
+ */
+function wrongObjectHint(id: string, objectType: string, parentId?: string): string | undefined {
   switch (objectType) {
     case 'Translation':
       return parentId
@@ -273,7 +317,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The gene symbol or stable ID was not found in Ensembl.',
+      when: "The gene symbol or stable ID was not found in Ensembl. For an ID Ensembl retired, the message and data.retired name the last release that held it, its last version, and the replacements Ensembl's archive records; data.retired also names its object type, and for a translation or exon the recovery says where its replacement is read.",
       recovery:
         'Verify the symbol spelling or ID format. Confirm the species name with ensembl_list_species ' +
         'and nameContains (a genus or common name), then retry. A version suffix is already dropped ' +
@@ -350,7 +394,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
             query: id,
             reason: 'wrong_object_type',
             error: wrongObjectMessage(id, entry),
-            recovery: wrongObjectHint(id, entry) ?? wrongObjectRecovery,
+            recovery: wrongObjectHint(id, entry.objectType, entry.parentId) ?? wrongObjectRecovery,
           });
         } else if (entry?.kind === 'unavailable') {
           failed.push({
@@ -359,12 +403,20 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
             error: `Ensembl omitted ${id} from the expanded lookup and the unexpanded type check failed: ${entry.error.message}`,
             recovery: EXPANDED_TYPE_CHECK_UNAVAILABLE_RECOVERY,
           });
+        } else if (entry?.retired) {
+          failed.push({
+            query: id,
+            reason: 'not_found',
+            error: retiredIdMessage(id, entry.retired),
+            recovery: retiredIdRecovery(entry.retired, wrongObjectHint),
+            retired: entry.retired,
+          });
         } else {
           failed.push({
             query: id,
             reason: 'not_found',
             error: `ID ${id} not found in Ensembl.`,
-            recovery: notFoundRecovery,
+            recovery: ID_NOT_FOUND_RECOVERY,
           });
         }
       }
@@ -498,15 +550,26 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
         .lookupGeneById(id, input.expand_transcripts, ctx)
         .catch((err: unknown) => {
           if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-            throw ctx.fail('not_found', `Gene ID "${input.id}" not found in Ensembl.`, undefined, {
-              cause: err,
-            });
+            const retired = retiredIdOf(err);
+            throw retired
+              ? ctx.fail(
+                  'not_found',
+                  retiredIdMessage(id, retired),
+                  retiredIdData(retired, wrongObjectHint),
+                  { cause: err },
+                )
+              : ctx.fail(
+                  'not_found',
+                  `Gene ID "${input.id}" not found in Ensembl.`,
+                  { recovery: { hint: ID_NOT_FOUND_RECOVERY } },
+                  { cause: err },
+                );
           }
           throw err;
         });
       if (found.kind === 'gene') return { gene: found.gene };
       const { objectType, parentId } = found;
-      const hint = wrongObjectHint(id, found);
+      const hint = wrongObjectHint(id, objectType, parentId);
       throw ctx.fail('wrong_object_type', wrongObjectMessage(id, found), {
         objectType,
         ...(parentId && { parentId }),
@@ -584,6 +647,17 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
           lines.push(
             `- **${escapeMarkdownInline(f.query)}** (${escapeMarkdownInline(f.reason)}): ${escapeMarkdownInline(f.error)}`,
           );
+          if (f.retired) {
+            const { objectType, lastRelease, latest, possibleReplacements } = f.retired;
+            const replacements = possibleReplacements.length
+              ? possibleReplacements
+                  .map(({ id, score }) => `${escapeMarkdownInline(id)} (score ${score})`)
+                  .join(', ')
+              : 'none recorded';
+            lines.push(
+              `  - **Retired:** ${escapeMarkdownInline(objectType)} ID, last release ${lastRelease}, last version ${escapeMarkdownInline(latest)}; possible replacements: ${replacements}`,
+            );
+          }
           for (const c of f.candidates ?? []) {
             lines.push('');
             renderGene(c, 4);

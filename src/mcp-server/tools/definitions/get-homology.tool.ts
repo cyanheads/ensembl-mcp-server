@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retired-id.js';
 import { pageOf, pastEndNotice } from '@/mcp-server/tools/paging.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
@@ -15,6 +16,57 @@ const HOMOLOGY_TYPES = ['orthologues', 'paralogues', 'all'] as const;
 
 /** Ensembl's rejection of a source or target species it does not know. */
 const UNKNOWN_SPECIES = /can not find internal name for species/i;
+
+/**
+ * The types Ensembl assigns to paralogues, genes related by duplication. Homoeologues
+ * (`homoeolog_*`, a polyploid genome's sub-genome copies) diverged by speciation, as orthologues
+ * did, so they are not ranked; neither is a row with any other type or none.
+ */
+const PARALOGUE_TYPES: ReadonlySet<string> = new Set([
+  'within_species_paralog',
+  'other_paralog',
+  'gene_split',
+]);
+
+const isParalogue = (h: HomologyEntry) => h.type !== undefined && PARALOGUE_TYPES.has(h.type);
+
+/**
+ * How a stable ID of another object type than a gene leads to the gene ID this tool takes,
+ * for a retired ID's replacement; undefined for a gene.
+ */
+function toGeneId(id: string, objectType: string): string | undefined {
+  switch (objectType) {
+    case 'Gene':
+      return undefined;
+    case 'Transcript':
+      return `This tool takes a gene ID: look ${id} up with ensembl_lookup_gene and pass its parentGeneId as id.`;
+    case 'Translation':
+      return `This tool takes a gene ID: ensembl_lookup_gene with id ${id} names its parent transcript, whose own lookup names the gene as parentGeneId; pass that as id.`;
+    default:
+      return 'This tool takes a gene ID: look the gene up by symbol with ensembl_lookup_gene and pass its id.';
+  }
+}
+
+/** Higher percId first; a row without one after every row with one. */
+function byPercIdDescending(a: HomologyEntry, b: HomologyEntry): number {
+  return (
+    Number(a.percId === undefined) - Number(b.percId === undefined) ||
+    (b.percId ?? 0) - (a.percId ?? 0)
+  );
+}
+
+/**
+ * Ranks paralogue rows by the percId each row shows, with a stable sort so ties keep
+ * Ensembl's order. Ensembl's own paralogue order follows no similarity (EGFR's ERBB2, ERBB4,
+ * and ERBB3 sit in the 30s and 40s of 53). Ranked rows fill only the positions paralogue rows
+ * held, so every other row keeps Ensembl's order and position under type=all.
+ */
+function rankParalogues(homologs: readonly HomologyEntry[]): HomologyEntry[] {
+  const ranked = homologs.filter(isParalogue).sort(byPercIdDescending);
+  let next = 0;
+  // `ranked` holds exactly one row per paralogue position, consumed in order.
+  return homologs.map((h) => (isParalogue(h) ? (ranked[next++] as HomologyEntry) : h));
+}
 
 const HomologyEntrySchema = z.object({
   targetId: z.string().describe('Ensembl stable ID of the homologous gene in the target species.'),
@@ -34,8 +86,7 @@ const HomologyEntrySchema = z.object({
     .string()
     .optional()
     .describe(
-      'Homology type: ortholog_one2one, ortholog_one2many, ortholog_many2many, ' +
-        'paralog_many2many, within_species_paralog, or similar.',
+      'Homology type Ensembl assigns: ortholog_one2one, ortholog_one2many, or ortholog_many2many for an orthologue; within_species_paralog, other_paralog, or gene_split (two fragments of one predicted gene) for a paralogue; homoeolog_one2one, homoeolog_one2many, or homoeolog_many2many for a homoeologue (a copy in another sub-genome of a polyploid genome such as wheat, returned only with type=all).',
     ),
   percId: z
     .number()
@@ -60,7 +111,7 @@ const HomologyEntrySchema = z.object({
 
 export const ensemblGetHomology = tool('ensembl_get_homology', {
   title: 'Get Gene Homologs',
-  description: `Find orthologs and/or paralogs of a gene across species. Returns each homolog's stable ID, species, homology type (ortholog_one2one, ortholog_one2many, paralog_many2many, etc.), percId and percPos (percent identical and positive positions, over the target protein's length), and taxonomy level. Essential for cross-species research — for example, "what is the mouse equivalent of human TP53?" or "how conserved is BRCA2 across mammals?". Provide either symbol + species or a stable gene ID. Target species can be filtered to a single species or left open to return all available homologs. Homologs keep Ensembl's own order, which starts with the closest relatives, and are returned max_results at a time (default 25); totalCount reports every homolog, and when more follow, nextOffset is the offset for the next page. A target_species outside the comparison Ensembl runs for the source species is answered from Ensembl's pan-taxonomic comparison when that comparison holds both species. Includes targetProteinId when available for ensembl_get_sequence with type="protein". targetSymbol is best-effort: a secondary gene lookup shares ten seconds across the returned rows and the remaining call deadline; missing names never remove homologs.`,
+  description: `Find orthologs and/or paralogs of a gene across species. Returns each homolog's stable ID, species, homology type (ortholog_one2one, ortholog_one2many, or ortholog_many2many; within_species_paralog, other_paralog, or gene_split; and, in polyploid genomes with type=all, homoeolog_one2one, homoeolog_one2many, or homoeolog_many2many), percId and percPos (percent identical and positive positions, over the target protein's length), and taxonomy level. Essential for cross-species research — for example, "what is the mouse equivalent of human TP53?" or "how conserved is BRCA2 across mammals?". Provide either symbol + species or a stable gene ID. Target species can be filtered to a single species or left open to return all available homologs. Paralogues are ranked by percId, highest first (rows without one last; ties keep Ensembl's order), and orthologues keep Ensembl's order, which starts near the source species but is not a relatedness ranking. With type=all, paralogue rows are ranked among themselves and every other row, orthologue or homoeologue, keeps its position. Homologs are returned max_results at a time (default 25); totalCount reports every homolog, and when more follow, nextOffset is the offset for the next page. A target_species outside the comparison Ensembl runs for the source species is answered from Ensembl's pan-taxonomic comparison when that comparison holds both species. Includes targetProteinId when available for ensembl_get_sequence with type="protein". targetSymbol is best-effort: a secondary gene lookup shares ten seconds across the returned rows and the remaining call deadline; missing names never remove homologs.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     symbol: z
@@ -103,7 +154,7 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
         'Type of homologs to return. ' +
           'orthologues: genes related by speciation (cross-species equivalents). ' +
           'paralogues: genes related by duplication (within or across species). ' +
-          'all: both orthologs and paralogs.',
+          'all: orthologs and paralogs, plus homoeologs (copies in the other sub-genomes) for a polyploid genome such as wheat.',
       ),
     max_results: z
       .number()
@@ -119,7 +170,7 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
       .min(0)
       .default(0)
       .describe(
-        "0-based position in Ensembl's homolog order where the returned page starts. Default 0. Pass nextOffset from a previous response to fetch the following page; an offset at or past totalCount returns no homologs.",
+        "0-based position where the returned page starts. Paralogues are ranked by percId, highest first, and orthologues keep Ensembl's order, as do homoeologues; the order is the same on every call. Default 0. Pass nextOffset from a previous response to fetch the following page; an offset at or past totalCount returns no homologs.",
       ),
   }),
   output: z.object({
@@ -130,7 +181,7 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
         ),
       )
       .describe(
-        "Homologous genes for the query gene, in Ensembl's order: at most max_results entries starting at offset.",
+        "Homologous genes for the query gene: at most max_results entries starting at offset. Paralogues are ranked by percId, highest first; orthologues keep Ensembl's order, as do homoeologues.",
       ),
     totalCount: z
       .number()
@@ -170,7 +221,7 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The gene symbol or stable ID was not found in Ensembl for the source species.',
+      when: "The gene symbol or stable ID was not found in Ensembl for the source species. For an ID Ensembl retired, the message and data.retired name the last release that held it, its last version, and the replacements Ensembl's archive records; data.retired also names its object type, and for an ID other than a gene the recovery says how its replacement leads to a gene ID.",
       recovery:
         'Verify the symbol spelling or use ensembl_lookup_gene to get the stable ID first. ' +
         'Confirm the species with ensembl_list_species, setting nameContains to a genus or common name.',
@@ -258,6 +309,14 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
       const result = await service
         .getHomologyById(idTrimmed, input.species, input.type, targetSpecies, ctx)
         .catch((err: unknown) => {
+          const retired = retiredIdOf(err);
+          if (retired) {
+            throw ctx.fail(
+              'not_found',
+              retiredIdMessage(idTrimmed, retired),
+              retiredIdData(retired, toGeneId),
+            );
+          }
           if (err instanceof McpError && err.data?.reason) throw err;
           const msg = err instanceof Error ? err.message : String(err);
           failOnUnknownSpecies(msg);
@@ -292,10 +351,11 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
       queryId = result.resolvedQueryId ?? submittedSymbol;
     }
 
-    // Ensembl returns the full homolog set, in the same order on every call (closest
-    // relatives first), so pages are slices of it; Ensembl has no paging of its own.
-    const totalCount = homologs.length;
-    const { page, nextOffset } = pageOf(homologs, input.offset, input.max_results || totalCount);
+    // Ensembl returns the full homolog set, in the same order on every call, and has no paging
+    // of its own; pages are slices of that set once its paralogue rows are ranked by percId.
+    const ordered = rankParalogues(homologs);
+    const totalCount = ordered.length;
+    const { page, nextOffset } = pageOf(ordered, input.offset, input.max_results || totalCount);
     const names = await service.getHomologyTargetSymbols(
       page.map((h) => h.targetId),
       ctx,

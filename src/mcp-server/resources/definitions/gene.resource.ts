@@ -5,11 +5,14 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retired-id.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
-import type { OtherObject } from '@/services/ensembl/types.js';
 
-/** Where to read what `id` names, by the type Ensembl holds it as; none for a type nothing here reads. */
-function readInstead(id: string, { objectType, parentId }: OtherObject): string | undefined {
+/**
+ * Where to read what `id` names, by the type Ensembl holds it as; none for a gene, which this
+ * resource reads, or a type nothing here reads.
+ */
+function readInstead(id: string, objectType: string, parentId?: string): string | undefined {
   switch (objectType) {
     case 'Transcript':
       return `Read ${parentId ? `its gene with ensembl://gene/${parentId}, or ` : ''}the transcript with ensembl://transcript/${id}.`;
@@ -39,7 +42,7 @@ export const ensemblGeneResource = resource('ensembl://gene/{id}', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The gene stable ID was not found in Ensembl.',
+      when: "The gene stable ID was not found in Ensembl. For an ID Ensembl retired, the message and data.retired name the last release that held it, its last version, and the replacements Ensembl's archive records; data.retired also names its object type, and for an ID other than a gene the recovery says where its replacement is read.",
       recovery:
         'Check the ID for typos: a version suffix is already dropped from an ENS… ID, so one still not found is mistyped or retired. Use ensembl_lookup_gene to resolve a symbol to a current stable ID.',
     },
@@ -58,19 +61,27 @@ export const ensemblGeneResource = resource('ensembl://gene/{id}', {
 
     const found = await service.lookupGeneOnly(params.id, ctx).catch((err: unknown) => {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        throw ctx.fail(
-          'not_found',
-          `Gene ${params.id} not found in Ensembl.`,
-          { ...ctx.recoveryFor('not_found') },
-          { cause: err },
-        );
+        const retired = retiredIdOf(err);
+        throw retired
+          ? ctx.fail(
+              'not_found',
+              retiredIdMessage(params.id, retired),
+              retiredIdData(retired, readInstead),
+              { cause: err },
+            )
+          : ctx.fail(
+              'not_found',
+              `Gene ${params.id} not found in Ensembl.`,
+              { ...ctx.recoveryFor('not_found') },
+              { cause: err },
+            );
       }
       throw err;
     });
     if (found.kind === 'gene') return found.gene;
 
     const { objectType, parentId } = found;
-    const hint = readInstead(params.id, found);
+    const hint = readInstead(params.id, objectType, parentId);
     throw ctx.fail(
       'wrong_object_type',
       `${params.id} is not a gene: its Ensembl object_type is ${objectType}.${parentId ? ` Its parent is ${parentId}.` : ''}`,

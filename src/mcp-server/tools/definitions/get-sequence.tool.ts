@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retired-id.js';
 import {
   clippedRegionNotice,
   compareDigitStrings,
@@ -15,17 +16,21 @@ import {
   isZeroEnd,
   mentionsInOrder,
   mitochondrionMessage,
+  mitochondrionRecovery,
   type ParsedRegion,
   parseEnsemblCoordDesc,
   parseRegion,
+  resolveAssembly,
   reversedMessage,
   zeroEndMessage,
 } from '@/mcp-server/tools/region-grammar.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
-import type { SequenceRecord } from '@/services/ensembl/types.js';
+import type { IdSequenceOptions, SequenceRecord } from '@/services/ensembl/types.js';
 
 const SEQUENCE_TYPES = ['genomic', 'cdna', 'cds', 'protein'] as const;
+
+const MASK_MODES = ['soft', 'hard', 'features'] as const;
 
 /** Ensembl's rejection of an unknown species; it quotes the name it could not find. */
 const UNKNOWN_SPECIES = /can not find internal name for species/i;
@@ -43,7 +48,9 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     '(e.g. homo_sapiens:13:32315086-32400268) or a bare chr:start-end with species set ' +
     '(e.g. id 13:32315086-32400268, species homo_sapiens), spanning at most 10,000,000 bases; ' +
     'a :-1 suffix (13:32315086-32315100:-1) returns the reverse-strand sequence. ' +
-    'Regions return genomic DNA only. Protein sequences require a transcript or protein stable ID ' +
+    'For region coordinates on an older assembly, set assembly (e.g. GRCh37 or hg19). ' +
+    'Regions return genomic DNA only. mask marks what Ensembl annotates in the sequence: soft lowercases repeats and hard turns them to N in genomic sequence, and features lowercases the introns (genomic) or UTRs (cdna) of a transcript so its exon and coding boundaries show. ' +
+    'Protein sequences require a transcript or protein stable ID ' +
     '(ENST…/ENSP…), not a gene ID — use ' +
     'ensembl_lookup_gene and its canonicalTranscript field first; expand_transcripts=true also supplies transcript biotypes and MANE Select accessions.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
@@ -89,6 +96,22 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
           'species in id takes precedence and this field is ignored. ' +
           'Unused for stable ID lookups — Ensembl infers species from the ID prefix.',
       ),
+    assembly: z
+      .string()
+      .trim()
+      .max(100)
+      .optional()
+      .describe(
+        'Genome assembly a region id is on, for coordinates from an older reference (e.g. ' +
+          'GRCh37 or hg19). Omit it, or give the species default (GRCh38 for human), to read ' +
+          'the region on the default assembly. Takes an assembly Ensembl lists for the species ' +
+          '(human: GRCh38, GRCh37, NCBI36, NCBI35, NCBI34; mouse: GRCm39, GRCm38, NCBIM37) in any ' +
+          'letter case; hg19 and hg38 read as GRCh37 and GRCh38, and a patch suffix (GRCh37.p13) ' +
+          'is dropped. Any other name fails as invalid_assembly, and so does hg19 with the ' +
+          'mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT. The returned ' +
+          'id names the assembly served (chromosome:GRCh37:…). Unused for stable IDs, whose ' +
+          'sequence Ensembl serves on the default assembly; notice says so.',
+      ),
     expand_5prime: z
       .number()
       .int()
@@ -108,6 +131,15 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
         "Number of base pairs to extend downstream (3' direction) of the requested feature. " +
           'Default 0. Only applies to genomic sequences and region queries; on a :-1 region ' +
           'it extends the lower coordinate.',
+      ),
+    mask: z
+      .union([
+        z.enum(MASK_MODES).describe('A masking mode: soft, hard, or features.'),
+        z.literal(''),
+      ])
+      .optional()
+      .describe(
+        "Masking Ensembl applies to the sequence, one mode per request. soft lowercases repeats and hard replaces them with N, in genomic sequence by stable ID or region. features lowercases a transcript's introns in genomic sequence or its UTRs in cdna, leaving exons (genomic) or the coding sequence (cdna) uppercase; it needs a transcript ID (ENST…), which one /lookup/id confirms first. A mode outside its scope — soft or hard on cdna, cds, or protein; features on a region, a gene or exon ID, cds, or protein — is not sent, and notice says so. Omit for no masking.",
       ),
     offset: z
       .number()
@@ -130,7 +162,11 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       ),
   }),
   output: z.object({
-    id: z.string().describe('The stable ID or region used for the lookup.'),
+    id: z
+      .string()
+      .describe(
+        "The stable ID used for the lookup, or for a region Ensembl's coordinate descriptor, which names the assembly (chromosome:GRCh37:7:140453130:140453140:1).",
+      ),
     version: z
       .number()
       .int()
@@ -144,7 +180,11 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       .describe(
         'The requested window of the sequence: at most max_length characters starting at offset. ' +
           'DNA sequences use IUPAC nucleotide codes (ACGT + ambiguity codes); protein sequences use ' +
-          'single-letter amino acid codes. Empty when offset is at or past the end.',
+          'single-letter amino acid codes. Empty when offset is at or past the end. Letter case ' +
+          'carries the mask: with mask soft, repeats are lowercase; with mask hard, repeats are N; ' +
+          'with mask features, exons are uppercase and introns lowercase in genomic sequence, the ' +
+          'coding sequence uppercase and UTRs lowercase in cdna, and expand_5prime/expand_3prime ' +
+          'flanks are uppercase like exons.',
       ),
     length: z
       .number()
@@ -170,9 +210,10 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       .string()
       .optional()
       .describe(
-        'Guidance about the returned sequence: clipped region bounds, N padding from flank expansion ' +
-          'past sequence-region bounds, how to continue when truncated, or why the window is empty ' +
-          'when the offset is past the end.',
+        'Guidance about the returned sequence: an assembly name read as another (hg19 as GRCh37) ' +
+          'or unused for a stable ID, a mask that was not applied and why, clipped region ' +
+          'bounds, N padding from flank expansion past sequence-region bounds, how to continue when ' +
+          'truncated, or why the window is empty when the offset is past the end.',
       ),
   },
 
@@ -184,7 +225,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The stable ID or region was not found in Ensembl.',
+      when: "The stable ID or region was not found in Ensembl. For a stable ID Ensembl retired, the message and data.retired name the last release that held it, its last version, and the replacements Ensembl's archive records; data.retired also names its object type.",
       recovery:
         'Verify the ID format (ENSG…, ENST…, ENSP…) or region coordinates. A version suffix is already dropped from an ENS… or LRG ID, so one still not found is mistyped or retired. Use ensembl_lookup_gene to get valid stable IDs first.',
     },
@@ -239,19 +280,40 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
         'C. elegans; use that name where M or chrM is rejected. ensembl_lookup_gene reports valid ' +
         'coordinates for any gene.',
     },
+    {
+      reason: 'invalid_assembly',
+      code: JsonRpcErrorCode.ValidationError,
+      when:
+        'assembly names no assembly Ensembl lists for the species of a region id, even read as ' +
+        'GRCh37/GRCh38 (hg19/hg38) or without a patch suffix, or is hg19 with the mitochondrion ' +
+        "(chrM, M, MT), whose hg19 sequence is not GRCh37's MT.",
+      recovery:
+        'Name an assembly the error message lists for the species (human: GRCh38, GRCh37, ' +
+        'NCBI36, NCBI35, NCBI34), or omit assembly for the default. GRCh37 MT is the rCRS, so ' +
+        'hg19 chrM positions need converting to it first.',
+    },
   ],
 
   async handler(input, ctx) {
+    const mask = input.mask || undefined;
+    const requestedAssembly = input.assembly || undefined;
     ctx.log.info('Fetching sequence', {
       id: input.id,
       type: input.type,
+      mask,
+      assembly: requestedAssembly,
       offset: input.offset,
       maxLength: input.max_length,
     });
     const service = getEnsemblService();
 
     let resolved: SequenceRecord;
-    let regionContext: { parsed: ParsedRegion; species: string } | undefined;
+    let regionContext: { parsed: ParsedRegion; species: string; assembly?: string } | undefined;
+    // How a requested assembly was read, or that a stable ID left it unused: the notice's first fragment.
+    let assemblyNotice: string | undefined;
+    // Ensembl leaves a sequence outside a mask's scope unchanged, so such a mask is not sent and
+    // this fragment says why.
+    let maskNotice: string | undefined;
     // Stable IDs never contain a colon, so an id with one is region input, and the
     // grammar decides whether it carries a species prefix.
     if (input.id.includes(':')) {
@@ -291,9 +353,22 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
           throw ctx.fail('invalid_species', `Species "${species}" not recognized by Ensembl.`);
         }
       };
+      // An assembly other than the species' default is sent as coord_system_version; the
+      // default, like an omitted assembly, sends nothing.
+      let assembly: string | undefined;
+      if (requestedAssembly) {
+        const names = await service.getAssemblyNames(species, ctx).catch((err: unknown) => {
+          failOnUnknownSpecies(err);
+          throw err;
+        });
+        const choice = resolveAssembly(requestedAssembly, names, species, parsed.chromosome);
+        if (choice.kind === 'invalid') throw ctx.fail('invalid_assembly', choice.message);
+        assemblyNotice = choice.notice;
+        if (choice.kind === 'other') assembly = choice.name;
+      }
       if (isMitochondrionAlias(parsed.chromosome)) {
         const check = await service
-          .checkMitochondrionAlias(species, parsed.chromosome, ctx)
+          .checkMitochondrionAlias(species, parsed.chromosome, ctx, assembly)
           .catch((err: unknown) => {
             failOnUnknownSpecies(err);
             throw err;
@@ -301,12 +376,32 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
         if (!check.resolves) {
           throw ctx.fail(
             'invalid_region',
-            mitochondrionMessage(parsed.region, parsed.chromosome, species, check.mitochondrion),
+            mitochondrionMessage(
+              parsed.region,
+              parsed.chromosome,
+              species,
+              check.mitochondrion,
+              assembly,
+            ),
+            mitochondrionRecovery(check.mitochondrion),
           );
         }
       }
+      if (mask === 'features') {
+        maskNotice = `mask "features" was not applied: it marks the exons of a transcript's genomic or cdna sequence and needs a transcript stable ID (ENST…), so a region is returned unmasked.`;
+      }
       resolved = await service
-        .getSequenceByRegion(species, parsed.region, input.expand_5prime, input.expand_3prime, ctx)
+        .getSequenceByRegion(
+          species,
+          parsed.region,
+          {
+            expand5prime: input.expand_5prime,
+            expand3prime: input.expand_3prime,
+            ...(mask !== 'features' && mask && { mask }),
+            ...(assembly && { assembly }),
+          },
+          ctx,
+        )
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           failOnUnknownSpecies(err);
@@ -322,10 +417,44 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
           }
           throw err;
         });
-      regionContext = { parsed, species };
+      regionContext = { parsed, species, ...(assembly && { assembly }) };
     } else {
+      if (requestedAssembly) {
+        assemblyNotice = `assembly ${requestedAssembly} was not used: it applies to region ids, and Ensembl serves the sequence of a stable ID on the default assembly of its species.`;
+      }
+      let idMask: IdSequenceOptions['mask'];
+      if (mask === 'soft' || mask === 'hard') {
+        if (input.type === 'genomic') idMask = mask;
+        else {
+          maskNotice = `mask "${mask}" was not applied: Ensembl masks repeats only in genomic sequence, so the ${input.type} sequence is returned unmasked.`;
+        }
+      } else if (mask === 'features') {
+        if (input.type === 'genomic' || input.type === 'cdna') {
+          // A gene ID's feature mask matches none of its transcripts and an exon's masks nothing,
+          // so features goes only to an ID Ensembl holds as a transcript. The check is a side read:
+          // a failure answers undefined and leaves the sequence unmasked; a cancellation fails the call.
+          const held = await service.lookupTranscript(input.id, ctx, { sideRead: true });
+          if (held?.kind === 'transcript') idMask = 'features';
+          else if (held?.kind === 'other') {
+            maskNotice = `mask "features" was not applied: ${input.id} is an Ensembl ${held.objectType}, and feature masking needs a transcript ID (ENST…), so the sequence is returned unmasked. Use canonicalTranscript from ensembl_lookup_gene for a gene, or an exon row's parentId from ensembl_query_region.`;
+          } else {
+            maskNotice = `mask "features" was not applied: Ensembl did not confirm that ${input.id} is a transcript, so the sequence is returned unmasked. Call again to apply it.`;
+          }
+        } else {
+          maskNotice = `mask "features" was not applied: it marks the exons of a transcript's genomic or cdna sequence, so the ${input.type} sequence is returned unmasked.`;
+        }
+      }
       resolved = await service
-        .getSequenceById(input.id, input.type, input.expand_5prime, input.expand_3prime, ctx)
+        .getSequenceById(
+          input.id,
+          input.type,
+          {
+            expand5prime: input.expand_5prime,
+            expand3prime: input.expand_3prime,
+            ...(idMask && { mask: idMask }),
+          },
+          ctx,
+        )
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           // Ensembl echoes the requested ID into "ID '<id>' not found", and the echo can
@@ -363,7 +492,10 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
             );
           }
           if (notFound) {
-            throw ctx.fail('not_found', `ID ${input.id} not found in Ensembl.`);
+            const retired = retiredIdOf(err);
+            throw retired
+              ? ctx.fail('not_found', retiredIdMessage(input.id, retired), retiredIdData(retired))
+              : ctx.fail('not_found', `ID ${input.id} not found in Ensembl.`);
           }
           throw err;
         });
@@ -378,9 +510,10 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       }
     }
 
-    // ctx.enrich.notice is last-wins, so clipping, flank N-padding, and windowing compose
-    // into ONE string, computed against the full resolved sequence before window slicing.
-    const fragments: string[] = [];
+    // ctx.enrich.notice is last-wins, so the assembly reading, an unapplied mask, clipping,
+    // flank N-padding, and windowing compose into ONE string, computed against the full
+    // resolved sequence before window slicing.
+    const fragments = [assemblyNotice, maskNotice].filter((f): f is string => f !== undefined);
     const desc = parseEnsemblCoordDesc(regionContext ? resolved.id : (resolved.description ?? ''));
     if (desc) {
       // Ensembl ignores flank expansion on non-genomic stable-ID requests; regions are always genomic.
@@ -417,7 +550,9 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       if (regionLength === undefined && highFlank > 0 && highOutermost?.toUpperCase() === 'N') {
         const species = regionContext?.species ?? (await service.lookupSpeciesById(input.id, ctx));
         if (species) {
-          regionLength = (await service.getRegionInfo(species, desc.name, ctx))?.length;
+          regionLength = (
+            await service.getRegionInfo(species, desc.name, ctx, regionContext?.assembly)
+          )?.length;
         }
       }
       const rightOverflow =

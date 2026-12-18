@@ -97,12 +97,22 @@ export type RawOverlapFeature = {
   description?: string;
   consequence_type?: string;
   clinical_significance?: string[];
+  /** A variation's alleles, reference first. */
   alleles?: string[];
+  /** A variation's database (dbSNP, ClinVar); other row types name their annotation source here. */
   source?: string;
-  /** Parent transcript stable ID (ENST…) for exon overlap rows. */
+  /** An exon's transcript (ENST…), or a transcript's gene (ENSG…). */
   Parent?: string;
   /** 1-based position of an exon within its parent transcript. */
   rank?: number;
+  /** 1 when a transcript is its gene's canonical transcript, else 0. */
+  is_canonical?: number;
+  /** A transcript's tags (MANE_Select, Ensembl_canonical, gencode_basic, …). */
+  tag?: string[];
+  /** A transcript's support level as Ensembl writes it (`1`, `1 (assigned to previous version 8)`). */
+  transcript_support_level?: string;
+  /** A gene's canonical transcript as `<id>.<version>`, the version empty when there is none. */
+  canonical_transcript?: string;
 };
 
 /**
@@ -113,8 +123,33 @@ export type RawOverlapFeature = {
 export type RawAssemblyInfo = {
   assembly_name?: string;
   default_coord_system_version?: string;
-  /** Reference top-level regions (chromosomes, unplaced scaffolds); patch and haplotype regions are absent. */
+  /** Every assembly Ensembl maps the species' coordinates from (GRCh38, GRCh37, NCBI36, …). */
+  coord_system_versions?: string[];
+  /**
+   * Reference top-level regions (chromosomes, unplaced scaffolds) of the default assembly,
+   * whatever `coord_system_version` asks; patch and haplotype regions are absent.
+   */
   top_level_region?: Array<{ name?: string }>;
+};
+
+/**
+ * The assembly names a species' coordinates can be given on: the default and every
+ * `coord_system_versions` entry, as Ensembl spells them.
+ */
+export type AssemblyNames = {
+  defaultName: string;
+  versions: readonly string[];
+};
+
+/**
+ * One aligned piece of a region on another assembly, from `/map/:species/:from/:region/:to`.
+ * An insertion keeps start = end + 1 on both sides.
+ */
+export type MappedSegment = {
+  /** The part of the requested region this piece covers, on the requested assembly. */
+  original: { start: number; end: number };
+  /** Where that part lies on the target assembly; strand -1 when it lies reversed. */
+  mapped: { chromosome: string; start: number; end: number; strand: 1 | -1 };
 };
 
 /**
@@ -160,6 +195,9 @@ export type RawColocatedVariant = {
   /** Strand `allele_string` and the `clin_sig_allele` keys read on, independent of the record's. */
   strand?: number;
   clinical_significance?: string[];
+  /** ClinVar somatic classifications at the position, `;`-joined; repeated on every colocated row there. */
+  clinvar_somatic_classification?: string;
+  /** `{ allele: { population: frequency } }`, allele keys on the VEP record's strand. */
   frequencies?: Record<string, unknown>;
   pubmed?: number[];
   somatic?: number;
@@ -276,11 +314,20 @@ export type AliasResolution =
   | { kind: 'unavailable'; error: McpError };
 
 /**
+ * What a species' reference regions show of its mitochondrion: the region named as one; none
+ * so named, which is not the same as none at all (Plasmodium's is Pf3D7_MIT_v3); or unknown,
+ * when the regions could not be read or the assembly is not the default, for which Ensembl
+ * lists none.
+ */
+export type SpeciesMitochondrion =
+  { kind: 'named'; name: string } | { kind: 'none_named' } | { kind: 'unknown' };
+
+/**
  * Whether Ensembl resolves an `M`/`chrM` spelling to the species' mitochondrion; when it
- * does not, the name of the species' mitochondrion, if one is recognizable.
+ * does not, what the species' reference regions show of it.
  */
 export type MitochondrionAliasCheck =
-  { resolves: true } | { resolves: false; mitochondrion?: string };
+  { resolves: true } | { resolves: false; mitochondrion: SpeciesMitochondrion };
 
 /**
  * Length and assembly name of one sequence region from `/info/assembly/:species/:region`.
@@ -336,6 +383,20 @@ export type OtherObject = {
   parentId?: string;
 };
 
+/**
+ * Ensembl's archive record of a retired stable ID (`POST /archive/id` with `is_current` empty):
+ * its object type (`Gene`, `Transcript`, `Translation`, `Exon`), the last release that held it,
+ * the ID with its last version (`latest`, echoed in the letter case the ID was sent in), and
+ * the IDs Ensembl's ID mapping proposes in its place, which are of the same object type, with
+ * their 0-1 scores, empty when it records none.
+ */
+export type RetiredId = {
+  objectType: string;
+  lastRelease: number;
+  latest: string;
+  possibleReplacements: Array<{ id: string; score: number }>;
+};
+
 export type SequenceRecord = {
   id: string;
   version?: number;
@@ -348,6 +409,34 @@ export type SequenceRecord = {
    */
   molecule?: string;
   description?: string;
+};
+
+/** Ensembl's repeat masking: `soft` lowercases repeats, `hard` replaces them with N. */
+export type RepeatMask = 'soft' | 'hard';
+
+/** Request options for `/sequence/region`; each is sent as given. */
+export type RegionSequenceOptions = {
+  /** Bases added on the region's 5' side; 0 or absent adds none. */
+  expand5prime?: number;
+  /** Bases added on the region's 3' side; 0 or absent adds none. */
+  expand3prime?: number;
+  mask?: RepeatMask;
+  /** Assembly the coordinates are on, sent as `coord_system_version`; absent for the default. */
+  assembly?: string;
+};
+
+/** Request options for `/sequence/id`. */
+export type IdSequenceOptions = {
+  /** Bases added on the feature's 5' side, sent for genomic sequence only; 0 or absent adds none. */
+  expand5prime?: number;
+  /** Bases added on the feature's 3' side, sent for genomic sequence only; 0 or absent adds none. */
+  expand3prime?: number;
+  /**
+   * Repeat masking, or `features` (sent as `mask_feature=1`): a transcript's introns (genomic)
+   * or UTRs (cdna) lowercase. Ensembl takes one mode per request, so one field carries both
+   * kinds. Sent as given.
+   */
+  mask?: RepeatMask | 'features';
 };
 
 export type OverlapFeature = {
@@ -372,6 +461,20 @@ export type OverlapFeature = {
   parentId?: string;
   /** 1-based rank of an exon within its parent transcript. */
   rank?: number;
+  /** Gene stable ID a transcript feature belongs to. */
+  parentGeneId?: string;
+  /** Whether a transcript feature is its gene's canonical transcript. */
+  isCanonical?: boolean;
+  /** A transcript feature's tags (MANE_Select, Ensembl_canonical, gencode_basic, …). */
+  tags?: string[];
+  /** A transcript feature's support level, as Ensembl writes it. */
+  transcriptSupportLevel?: string;
+  /** A gene feature's canonical transcript, as `ensembl_lookup_gene` names it. */
+  canonicalTranscript?: string;
+  /** A variation feature's alleles, reference first. */
+  alleles?: string[];
+  /** A variation feature's database (dbSNP, ClinVar, HGMD-PUBLIC). */
+  source?: string;
 };
 
 export type VepConsequence = {
@@ -399,7 +502,13 @@ export type ColocatedVariant = {
   /** Strand `alleleString` and the `clinicalSignificanceByAllele` keys read on. */
   strand?: number;
   clinicalSignificance?: string[];
+  /** ClinVar's somatic classification at the position, as Ensembl writes it; names no allele. */
+  clinicalSignificanceSomatic?: string;
+  /** Population frequencies by allele, then population; allele keys on the VEP record's strand. */
+  frequencies?: Record<string, Record<string, number>>;
   pubmed?: number[];
+  /** True when Ensembl marks the record somatic; omitted otherwise. */
+  somatic?: boolean;
 };
 
 export type VepRecord = {
@@ -459,6 +568,26 @@ export type XrefEntry = {
   infoText?: string;
   linkageTypes?: string[];
 };
+
+/** One row of `/info/external_dbs/:species`. */
+export type RawExternalDb = {
+  name?: string;
+  display_name?: string | null;
+  description?: string | null;
+  release?: string | null;
+};
+
+/**
+ * How a `dbname` an xref filter matched nothing for compares with Ensembl's external database
+ * names: an internal name itself (any case), one internal name by normalized internal or display
+ * name, several such names, or none, with up to 10 internal names whose normalized name or
+ * display name contains it and how many contain it in all.
+ */
+export type ExternalDbMatch =
+  | { kind: 'exact'; name: string }
+  | { kind: 'mapped'; name: string }
+  | { kind: 'ambiguous'; names: string[] }
+  | { kind: 'unknown'; containing: string[]; containingCount: number };
 
 export type SpeciesInfo = {
   name: string;

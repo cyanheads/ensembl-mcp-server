@@ -19,15 +19,20 @@ import { type RetryAttempt, requestContextService, withRetry } from '@cyanheads/
 import { getServerConfig } from '@/config/server-config.js';
 import type {
   AliasResolution,
+  AssemblyNames,
   EnsemblErrorEnvelope,
+  ExternalDbMatch,
   GeneRecord,
   HomologyAmbiguousCandidate,
   HomologyEntry,
   HomologyResult,
+  IdSequenceOptions,
+  MappedSegment,
   MitochondrionAliasCheck,
   OtherObject,
   OverlapFeature,
   RawAssemblyInfo,
+  RawExternalDb,
   RawGeneRecord,
   RawHomologyResponse,
   RawLookupObject,
@@ -41,8 +46,11 @@ import type {
   RawXrefEntry,
   RawXrefSymbolEntry,
   RegionInfo,
+  RegionSequenceOptions,
+  RetiredId,
   SequenceRecord,
   SpeciesInfo,
+  SpeciesMitochondrion,
   TranscriptRecord,
   VepRecord,
   XrefEntry,
@@ -79,6 +87,13 @@ const PERL_DIE_LOCATION = / at \/\S+ line \d+/;
 const NO_SLICE = /^No slice found for location/i;
 
 /**
+ * How `/map` refuses a sequence-region name the requested assembly does not list, quoted:
+ * `'No slice found for chr7 on coord_system chromosome and assembly GRCh37'`. Matched as a
+ * prefix, as Ensembl words it.
+ */
+const MAP_NO_SLICE = "'No slice found for ";
+
+/**
  * How Ensembl's homology endpoints open their answer when `target_species` names no genome
  * in the comparison Ensembl runs for the source species. Matched as a prefix of the whole
  * message: Ensembl's wording, never this service's.
@@ -102,14 +117,21 @@ const PAN_HOMOLOGY_SPECIES_PATH = '/info/compara/species_sets/PROTEIN_TREES?comp
  */
 const SYMBOL_LOOKUP_CHUNK = 5;
 const SYMBOL_LOOKUP_CONCURRENCY = 3;
-/** One budget across every name request of a call, inside its remaining call deadline. */
-const SYMBOL_LOOKUP_BUDGET_MS = 10_000;
 
 /**
- * Short secondary timeout for optional `/info/assembly/:species/:region` reads so an
- * outage on assembly info never starves VEP or overlap calls.
+ * Budget for one best-effort secondary read (homolog names, the stable-ID archive, the external
+ * database list), across every request it makes, inside the call's remaining deadline.
  */
-export const REGION_INFO_TIMEOUT_MS = 8_000;
+export const SECONDARY_READ_BUDGET_MS = 10_000;
+
+/**
+ * Species whose `/info/external_dbs` list a `dbname` is checked against. Ensembl's lists are
+ * per species, and human's holds every entry of the lists measured across all five divisions.
+ */
+const EXTERNAL_DBS_PATH = '/info/external_dbs/homo_sapiens';
+
+/** Most internal names an unrecognized `dbname` lists among those containing it. */
+const EXTERNAL_DB_SUGGESTIONS_MAX = 10;
 
 /** Maximum entries kept in the process-level region-info cache (LRU eviction). */
 export const REGION_INFO_CACHE_MAX = 2_000;
@@ -198,6 +220,40 @@ function parseRegionInfo(value: unknown): RegionInfo | undefined {
       ? value.assembly_name
       : undefined;
   return { length: value.length, ...(assemblyName && { assemblyName }) };
+}
+
+/**
+ * Region-info cache key: one sequence region on one assembly. The default assembly's key
+ * carries none, as it did before other assemblies were read.
+ */
+function regionInfoKey(species: string, regionName: string, assembly: string | undefined): string {
+  const base = `${species.toLowerCase()}\u0000${regionName}`;
+  return assembly === undefined ? base : `${base}\u0000${assembly}`;
+}
+
+/** The query parameter naming a non-default assembly; none for the default. */
+function coordSystemParams(assembly: string | undefined): string[] {
+  return assembly === undefined ? [] : [`coord_system_version=${encodeURIComponent(assembly)}`];
+}
+
+function parseMapCoords(value: unknown): MappedSegment['mapped'] | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const { seq_region_name: chromosome, start, end, strand } = value;
+  if (typeof chromosome !== 'string' || !chromosome) return undefined;
+  if (!safeInteger(start) || !safeInteger(end) || (strand !== 1 && strand !== -1)) return undefined;
+  return { chromosome, start, end, strand };
+}
+
+/** `/map`'s segments; a body that is not a `mappings` list throws {@link unexpectedShape}. */
+function parseMapSegments(value: unknown): MappedSegment[] {
+  const { mappings } = assertPlainObject(value, 'map_response');
+  if (!Array.isArray(mappings)) throw unexpectedShape('map_response');
+  return mappings.map((mapping: unknown) => {
+    const original = isPlainObject(mapping) ? parseMapCoords(mapping.original) : undefined;
+    const mapped = isPlainObject(mapping) ? parseMapCoords(mapping.mapped) : undefined;
+    if (!original || !mapped) throw unexpectedShape('map_response');
+    return { original: { start: original.start, end: original.end }, mapped };
+  });
 }
 
 function isDirectSymbolMiss(err: unknown): boolean {
@@ -340,13 +396,18 @@ function parseEnsemblBody<T>(status: number, text: string): T {
 
 // --- Normalizers ---
 
+/**
+ * A gene's `canonical_transcript` as an ID that chains. Ensembl builds it as `<id>.<version>`
+ * and leaves the version empty for transcripts without one (`FBtr0084360.`, `AT2G18790.1.`),
+ * so that trailing dot is dropped.
+ */
+function canonicalTranscriptId(raw: string | undefined): string | undefined {
+  return raw?.endsWith('.') ? raw.slice(0, -1) : raw;
+}
+
 function normalizeGene(raw: RawGeneRecord): GeneRecord {
   const desc = raw.description?.split('[')[0]?.trim();
-  // Ensembl builds canonical_transcript as `<id>.<version>` and leaves the version empty for
-  // transcripts without one (`FBtr0084360.`, `AT2G18790.1.`); drop that dot so the ID chains.
-  const canonical = raw.canonical_transcript?.endsWith('.')
-    ? raw.canonical_transcript.slice(0, -1)
-    : raw.canonical_transcript;
+  const canonical = canonicalTranscriptId(raw.canonical_transcript);
   return {
     id: raw.id,
     ...(safeInteger(raw.version) && { version: raw.version }),
@@ -399,6 +460,17 @@ function normalizeTranscript(raw: RawTranscriptRecord): TranscriptRecord {
   };
 }
 
+/** A transcript stable ID's record, or the other object type Ensembl holds under the ID. */
+export type TranscriptLookup = { kind: 'transcript'; transcript: TranscriptRecord } | OtherObject;
+
+/** A `/lookup/id` answer read as {@link TranscriptLookup}: its `object_type` decides. */
+function readTranscriptLookup(value: unknown): TranscriptLookup {
+  const raw = assertLookupRecord<RawTranscriptRecord>(value);
+  return (
+    otherObject(raw, 'Transcript') ?? { kind: 'transcript', transcript: normalizeTranscript(raw) }
+  );
+}
+
 /**
  * The record's type and parent when Ensembl names a type outside `expected`; undefined for
  * an expected type and for a record that names none, which reads as the expected kind.
@@ -425,6 +497,7 @@ function normalizeSequence(raw: RawSequenceRecord, type: string): SequenceRecord
 }
 
 function normalizeOverlapFeature(raw: RawOverlapFeature): OverlapFeature {
+  const canonical = canonicalTranscriptId(raw.canonical_transcript);
   return {
     ...(raw.id && { id: raw.id }),
     ...(raw.external_name && { name: raw.external_name }),
@@ -445,6 +518,17 @@ function normalizeOverlapFeature(raw: RawOverlapFeature): OverlapFeature {
     // Parent is its gene), so scope these to exons to avoid mislabeling other modes.
     ...(raw.feature_type === 'exon' && raw.Parent && { parentId: raw.Parent }),
     ...(raw.feature_type === 'exon' && typeof raw.rank === 'number' && { rank: raw.rank }),
+    ...(raw.feature_type === 'transcript' && raw.Parent && { parentGeneId: raw.Parent }),
+    ...(typeof raw.is_canonical === 'number' && { isCanonical: raw.is_canonical === 1 }),
+    ...(raw.tag?.length && { tags: raw.tag }),
+    ...(raw.transcript_support_level && {
+      transcriptSupportLevel: raw.transcript_support_level,
+    }),
+    ...(canonical && { canonicalTranscript: canonical }),
+    ...(raw.alleles?.length && { alleles: raw.alleles }),
+    // Every row type carries `source`, but only a variation's names a database (dbSNP,
+    // ClinVar); the others name the annotation that built them (havana, Ensembl).
+    ...(raw.feature_type === 'variation' && raw.source && { source: raw.source }),
   };
 }
 
@@ -531,6 +615,7 @@ function normalizeVep(raw: RawVepRecord): VepRecord {
         termsByAllele.set(allele, terms);
       }
       const clinicalSignificance = cv.clin_sig ?? cv.clinical_significance;
+      const frequencies = alleleFrequencies(cv.frequencies);
       return {
         ...(cv.id && { id: cv.id }),
         ...(cv.allele_string && { alleleString: cv.allele_string }),
@@ -542,10 +627,34 @@ function normalizeVep(raw: RawVepRecord): VepRecord {
         ...(cv.clin_sig_ref_allele && {
           clinicalSignificanceReferenceAllele: cv.clin_sig_ref_allele,
         }),
+        ...(cv.clinvar_somatic_classification && {
+          clinicalSignificanceSomatic: cv.clinvar_somatic_classification,
+        }),
+        ...(frequencies && { frequencies }),
         ...(cv.pubmed?.length && { pubmed: cv.pubmed }),
+        ...(cv.somatic === 1 && { somatic: true }),
       };
     }),
   };
+}
+
+/**
+ * A colocated record's `frequencies` (`{ allele: { population: frequency } }`) with only
+ * numeric frequencies kept, zeros included; an allele left with none is dropped, and
+ * nothing left is `undefined`. Allele keys pass through as Ensembl sends them, on the VEP
+ * record's strand.
+ */
+function alleleFrequencies(raw: unknown): Record<string, Record<string, number>> | undefined {
+  if (typeof raw !== 'object' || raw === null) return;
+  const byAllele = Object.entries(raw).flatMap(([allele, populations]) => {
+    if (typeof populations !== 'object' || populations === null || Array.isArray(populations))
+      return [];
+    const numeric = Object.entries(populations).filter(
+      (entry): entry is [string, number] => typeof entry[1] === 'number',
+    );
+    return numeric.length > 0 ? [[allele, Object.fromEntries(numeric)] as const] : [];
+  });
+  return byAllele.length > 0 ? Object.fromEntries(byAllele) : undefined;
 }
 
 type RawHomologyDataEntry = NonNullable<RawHomologyResponse['data']>[number];
@@ -594,6 +703,124 @@ function normalizeXref(raw: RawXrefEntry): XrefEntry {
   };
 }
 
+/** The entries of a `POST /archive/id` answer, which is `null` when it knows none of the IDs. */
+function parseArchiveEntries(value: unknown): Record<string, unknown>[] {
+  if (value === null) return [];
+  return assertArray<unknown>(value).map((entry) => assertPlainObject(entry, 'archive_entry'));
+}
+
+/**
+ * The record of an archive entry that marks its ID retired (`is_current` empty); undefined for a
+ * current ID, or for an entry missing a field the record states, rather than a partial record.
+ */
+function parseRetiredEntry(entry: Record<string, unknown>): RetiredId | undefined {
+  const {
+    is_current: isCurrent,
+    type: objectType,
+    latest,
+    release,
+    possible_replacement: replacements,
+  } = entry;
+  if (isCurrent !== '') return undefined;
+  const lastRelease =
+    typeof release === 'string' || typeof release === 'number' ? Number(release) : Number.NaN;
+  if (
+    typeof objectType !== 'string' ||
+    !objectType ||
+    typeof latest !== 'string' ||
+    !latest ||
+    !Number.isSafeInteger(lastRelease) ||
+    lastRelease <= 0 ||
+    !Array.isArray(replacements)
+  ) {
+    return undefined;
+  }
+  const possibleReplacements: RetiredId['possibleReplacements'] = [];
+  for (const replacement of replacements) {
+    if (
+      !isPlainObject(replacement) ||
+      typeof replacement.stable_id !== 'string' ||
+      !replacement.stable_id ||
+      typeof replacement.score !== 'number' ||
+      !Number.isFinite(replacement.score)
+    ) {
+      return undefined;
+    }
+    possibleReplacements.push({ id: replacement.stable_id, score: replacement.score });
+  }
+  return { objectType, lastRelease, latest, possibleReplacements };
+}
+
+/**
+ * Lowercase letters and digits only: how a `dbname` meets Ensembl's names, so `Uniprot SWISSPROT`
+ * and the display name `UniProtKB/Swiss-Prot` both reach `Uniprot/SWISSPROT`. One character class
+ * with no quantifier, so linear in the input.
+ */
+function normalizeDbName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/** One distinct internal name and display name pair of the external database list. */
+interface ExternalDbName {
+  lowerName: string;
+  name: string;
+  normalizedDisplayName: string;
+  normalizedName: string;
+}
+
+/**
+ * The distinct name pairs of an `/info/external_dbs` answer. Rows repeat per release (`PFAM`
+ * seven times), so pairs are kept once. An answer listing no database is malformed: every
+ * species has some.
+ */
+function parseExternalDbs(value: unknown): ExternalDbName[] {
+  const pairs = new Map<string, ExternalDbName>();
+  for (const row of assertArray<unknown>(value)) {
+    const { name, display_name: displayName } = assertPlainObject(
+      row,
+      'external_db',
+    ) as RawExternalDb;
+    if (typeof name !== 'string' || !name) throw unexpectedShape('external_db');
+    const display = typeof displayName === 'string' ? displayName : '';
+    pairs.set(JSON.stringify([name, display]), {
+      name,
+      lowerName: name.toLowerCase(),
+      normalizedName: normalizeDbName(name),
+      normalizedDisplayName: normalizeDbName(display),
+    });
+  }
+  if (pairs.size === 0) throw unexpectedShape('external_dbs');
+  return [...pairs.values()];
+}
+
+/** Matches `dbname` against the external database list, in the order {@link ExternalDbMatch} states. */
+function matchExternalDb(dbname: string, dbs: readonly ExternalDbName[]): ExternalDbMatch {
+  const lower = dbname.toLowerCase();
+  const exact = dbs.find((db) => db.lowerName === lower);
+  if (exact) return { kind: 'exact', name: exact.name };
+  const query = normalizeDbName(dbname);
+  // Nothing left to compare (a dbname of punctuation alone) matches nothing.
+  if (!query) return { kind: 'unknown', containing: [], containingCount: 0 };
+  const namesWhere = (test: (normalized: string) => boolean) =>
+    [
+      ...new Set(
+        dbs
+          .filter((db) => test(db.normalizedName) || test(db.normalizedDisplayName))
+          .map((db) => db.name),
+      ),
+    ].sort();
+  const matched = namesWhere((normalized) => normalized === query);
+  const [only] = matched;
+  if (only !== undefined && matched.length === 1) return { kind: 'mapped', name: only };
+  if (matched.length > 1) return { kind: 'ambiguous', names: matched };
+  const containing = namesWhere((normalized) => normalized.includes(query));
+  return {
+    kind: 'unknown',
+    containing: containing.slice(0, EXTERNAL_DB_SUGGESTIONS_MAX),
+    containingCount: containing.length,
+  };
+}
+
 function normalizeSpecies(raw: RawSpeciesResponse): SpeciesInfo[] {
   return (raw.species ?? []).map((s) => ({
     name: s.name ?? '',
@@ -616,6 +843,20 @@ interface RequestOptions {
   method?: 'GET' | 'POST';
 }
 
+/** One species' `/info/assembly/:species` answer, as far as it carries each field. */
+interface AssemblyInfo {
+  defaultName?: string;
+  topLevelRegions: Set<string>;
+  versions: readonly string[];
+}
+
+/** A region `mapRegion` aligns: 1-based coordinates, start = end + 1 for an insertion point. */
+export interface RegionToMap {
+  chromosome: string;
+  end: number | string;
+  start: number | string;
+}
+
 /** A species read shared by concurrent calls; `stop` aborts it once no call waits on it. */
 interface PanHomologyLoad {
   species: Promise<ReadonlySet<string>>;
@@ -625,36 +866,33 @@ interface PanHomologyLoad {
 
 /**
  * Per-ID outcome of `lookupGenesBatch`: a Gene or Transcript record, another Ensembl object
- * type (`Translation`, `Exon`, etc.), absent from Ensembl, or `unavailable` when Ensembl
- * omitted the ID from an expanded batch and the unexpanded type check failed.
+ * type (`Translation`, `Exon`, etc.), absent from Ensembl (with the archive's record when
+ * Ensembl retired the ID), or `unavailable` when Ensembl omitted the ID from an expanded batch
+ * and the unexpanded type check failed.
  */
 export type BatchIdLookupEntry =
   | { kind: 'gene'; gene: GeneRecord }
   | OtherObject
-  | { kind: 'not_found' }
+  | { kind: 'not_found'; retired?: RetiredId }
   | { kind: 'unavailable'; error: McpError };
 
 export class EnsemblService {
   private readonly baseUrl: string;
   /**
-   * Default assembly per species for this process. The endpoint's assembly can
-   * only change with a restart under a different ENSEMBL_BASE_URL, so a resolved
-   * value is kept for the process lifetime; failed lookups are never stored.
+   * Default assembly, assembly versions, and reference top-level region names
+   * (chromosomes and unplaced scaffolds, never patch or haplotype regions) per species.
+   * The endpoint's assembly can only change with a restart under a different
+   * ENSEMBL_BASE_URL, so an answer is kept for the process lifetime; failed and
+   * malformed answers are never stored.
    */
-  private readonly defaultAssemblies = new Map<string, string>();
+  private readonly assemblies = new Map<string, AssemblyInfo>();
   /**
-   * Reference top-level region names per species (chromosomes and unplaced
-   * scaffolds, never patch or haplotype regions), kept for the process lifetime
-   * on the same grounds as defaultAssemblies.
-   */
-  private readonly referenceRegions = new Map<string, Set<string>>();
-  /**
-   * Per species and `M`/`chrM` spelling, whether Ensembl resolves it to the
-   * mitochondrion, kept for the process lifetime on the same grounds.
+   * Per species, `M`/`chrM` spelling, and assembly, whether Ensembl resolves the name to
+   * the mitochondrion, kept for the process lifetime on the same grounds.
    */
   private readonly mitochondrionAliases = new Map<string, boolean>();
   /**
-   * Length and assembly per `(species.toLowerCase(), regionName)`, bounded to
+   * Length and assembly per `(species.toLowerCase(), regionName, assembly)`, bounded to
    * {@link REGION_INFO_CACHE_MAX} entries with LRU eviction; failures are never cached.
    */
   private readonly regionInfo = new Map<string, RegionInfo>();
@@ -666,11 +904,16 @@ export class EnsemblService {
   private readonly callStarts = new WeakMap<Context, number>();
   /**
    * The species in Ensembl's pan-taxonomic comparison, lowercased, kept for the process
-   * lifetime on the same grounds as defaultAssemblies once a read succeeds.
+   * lifetime on the same grounds as assemblies once a read succeeds.
    */
   private panHomologySpecies: ReadonlySet<string> | undefined;
   /** The pan-taxonomic species read in flight, shared by every call waiting on it. */
   private panHomologyLoad: PanHomologyLoad | undefined;
+  /**
+   * Ensembl's external database names, kept for the process lifetime on the same grounds as
+   * assemblies once a read succeeds; a failed read is never kept.
+   */
+  private externalDbs: readonly ExternalDbName[] | undefined;
 
   constructor(_config: AppConfig, _storage: StorageService) {
     this.baseUrl = getServerConfig().baseUrl;
@@ -790,6 +1033,103 @@ export class EnsemblService {
     }
   }
 
+  /**
+   * A best-effort read beside a call's primary answer, which never depends on it: one attempt
+   * of `read`, no retries, every request it makes sharing {@link SECONDARY_READ_BUDGET_MS}
+   * capped by the call's remaining deadline, on `attempt.signal` (that budget plus the caller's
+   * cancellation). Any failure — transport, error envelope, timeout, or a body `read` rejects as
+   * malformed — logs and resolves `undefined`, and so does a call whose deadline is already
+   * spent, sending nothing. Both log at `logLevel`: `warning` by default, so an outage of the
+   * read shows at the default log level; `debug` for a read whose failure is routine (homolog
+   * names, whose budget runs out on wide answers). Caller cancellation propagates and logs
+   * nothing. Nothing is cached here: a caller keeps only a value it received, so a failed read
+   * is never kept.
+   */
+  private async readSecondary<T>(
+    operation: string,
+    ctx: Context,
+    read: (attempt: RetryAttempt) => Promise<T>,
+    logLevel: 'warning' | 'debug' = 'warning',
+  ): Promise<T | undefined> {
+    ctx.signal.throwIfAborted();
+    const callStart = this.callStarts.get(ctx) ?? Date.now();
+    this.callStarts.set(ctx, callStart);
+    const budget = Math.min(
+      SECONDARY_READ_BUDGET_MS,
+      callStart + ENSEMBL_CALL_DEADLINE_MS - Date.now(),
+    );
+    if (budget <= 0) {
+      ctx.log[logLevel](`${operation} skipped: call deadline exhausted`);
+      return undefined;
+    }
+    try {
+      return await withRetry(read, {
+        operation,
+        signal: ctx.signal,
+        deadlineMs: budget,
+        maxRetries: 0,
+      });
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      ctx.log[logLevel](`${operation} failed`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
+  }
+
+  // --- Stable-ID archive ---
+
+  /**
+   * The archive's record of each retired ID in `ids`, keyed by the ID as given, from one
+   * `POST /archive/id` of the distinct IDs without their versions (the archive, like every
+   * stable-ID endpoint, misses a versioned ID), read through {@link readSecondary}. Ensembl
+   * takes at most 1,000 IDs a request; every caller sends at most 20. An ID the archive omits
+   * (unknown, or outside the vertebrate archive) or holds as current gets no entry, and a
+   * failed or malformed read answers an empty map. The POST serves single IDs too: Ensembl's
+   * `GET /archive/id` crashes on a non-vertebrate ID instead of omitting it.
+   */
+  async getRetiredIds(ids: string[], ctx: Context): Promise<Map<string, RetiredId>> {
+    const keys = [...new Set(ids.map(unversioned))];
+    const entries = await this.readSecondary(
+      'Ensembl stable-ID archive read',
+      ctx,
+      async (attempt) =>
+        parseArchiveEntries(
+          await this.fetchJson<unknown>(
+            '/archive/id',
+            ctx,
+            { method: 'POST', body: { id: keys } },
+            attempt,
+          ),
+        ),
+    );
+    const byKey = new Map<string, RetiredId>();
+    for (const entry of entries ?? []) {
+      const record = parseRetiredEntry(entry);
+      // Ensembl echoes each ID as sent, so the key it was sent under finds it.
+      if (record && typeof entry.id === 'string') byKey.set(entry.id, record);
+    }
+    const retired = new Map<string, RetiredId>();
+    for (const id of ids) {
+      const record = byKey.get(unversioned(id));
+      if (record) retired.set(id, record);
+    }
+    return retired;
+  }
+
+  /**
+   * Rethrows `err`. A not-found answer for the stable ID `id` first gains `data.retired`, the
+   * archive's record, when Ensembl retired the ID; its message and other data stay.
+   */
+  private async rethrowRetired(id: string, err: unknown, ctx: Context): Promise<never> {
+    if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+      const retired = (await this.getRetiredIds([id], ctx)).get(id);
+      if (retired) throw notFound(err.message, { ...err.data, retired }, { cause: err });
+    }
+    throw err;
+  }
+
   // --- Gene lookup ---
 
   async lookupGene(
@@ -812,22 +1152,27 @@ export class EnsemblService {
   ): Promise<{ kind: 'gene'; gene: GeneRecord } | OtherObject> {
     const path = `/lookup/id/${encodeURIComponent(unversioned(id))}`;
     let raw: RawGeneRecord;
-    if (expandTranscripts) {
-      try {
-        raw = assertLookupRecord<RawGeneRecord>(
-          await this.fetchWithRetry<unknown>(`${path}?expand=1&mane=1`, ctx),
-        );
-      } catch (err) {
-        if (!(err instanceof McpError) || !err.message.startsWith(EXPAND_REFUSED)) throw err;
-        const other = otherObject(
-          assertLookupRecord<RawLookupObject>(await this.fetchWithRetry<unknown>(path, ctx)),
-          ...expected,
-        );
-        if (!other) throw err;
-        return other;
+    try {
+      raw = assertLookupRecord<RawGeneRecord>(
+        await this.fetchWithRetry<unknown>(
+          expandTranscripts ? `${path}?expand=1&mane=1` : path,
+          ctx,
+        ),
+      );
+    } catch (err) {
+      if (
+        !expandTranscripts ||
+        !(err instanceof McpError) ||
+        !err.message.startsWith(EXPAND_REFUSED)
+      ) {
+        return this.rethrowRetired(id, err, ctx);
       }
-    } else {
-      raw = assertLookupRecord<RawGeneRecord>(await this.fetchWithRetry<unknown>(path, ctx));
+      const other = otherObject(
+        assertLookupRecord<RawLookupObject>(await this.fetchWithRetry<unknown>(path, ctx)),
+        ...expected,
+      );
+      if (!other) throw err;
+      return other;
     }
     return otherObject(raw, ...expected) ?? { kind: 'gene', gene: normalizeGene(raw) };
   }
@@ -836,7 +1181,8 @@ export class EnsemblService {
    * The Gene or Transcript record for a stable ID, or what Ensembl holds under it instead.
    * Records omitting `object_type` read as a gene record. When `expandTranscripts` is true
    * and Ensembl refuses expansion for a Translation or Exon, one unexpanded request learns
-   * its type (the refusal stands if it names none).
+   * its type (the refusal stands if it names none). A not-found ID Ensembl retired fails with
+   * the archive's record as `data.retired`, as every stable-ID method here does.
    */
   lookupGeneById(
     id: string,
@@ -866,6 +1212,8 @@ export class EnsemblService {
    * to `null` alongside missing IDs; one unexpanded `POST /lookup/id` on only those `null`/absent
    * keys separates `OtherObject` from `not_found`. If that secondary check fails with a
    * non-cancellation error, already-resolved genes stay and the unresolved IDs report `unavailable`.
+   * Every `not_found` ID then goes to one {@link getRetiredIds} read, and a retired one carries
+   * the archive's record.
    */
   async lookupGenesBatch(
     ids: string[],
@@ -931,6 +1279,13 @@ export class EnsemblService {
         result.set(id, { kind: 'not_found' });
       }
     }
+
+    const missing = ids.filter((id) => result.get(id)?.kind === 'not_found');
+    if (missing.length > 0) {
+      for (const [id, retired] of await this.getRetiredIds(missing, ctx)) {
+        result.set(id, { kind: 'not_found', retired });
+      }
+    }
     return result;
   }
 
@@ -977,27 +1332,7 @@ export class EnsemblService {
     ].sort();
   }
 
-  /**
-   * Reference top-level region names for a species, fetched once per process. An
-   * answer listing none is malformed (every species has top-level regions), so it
-   * is used for this call but not kept.
-   */
-  async getReferenceRegions(species: string, ctx: Context): Promise<Set<string>> {
-    const cached = this.referenceRegions.get(species);
-    if (cached) return cached;
-    const raw = assertPlainObject(
-      await this.fetchWithRetry<unknown>(`/info/assembly/${encodeURIComponent(species)}`, ctx),
-      'assembly_object',
-    ) as RawAssemblyInfo;
-    const regions = new Set(
-      (raw.top_level_region ?? []).flatMap((region) => (region.name ? [region.name] : [])),
-    );
-    if (regions.size > 0) this.referenceRegions.set(species, regions);
-    return regions;
-  }
-
-  private setRegionInfoCache(species: string, regionName: string, info: RegionInfo): void {
-    const key = `${species.toLowerCase()}\u0000${regionName}`;
+  private setRegionInfoCache(key: string, info: RegionInfo): void {
     if (this.regionInfo.has(key)) {
       this.regionInfo.delete(key);
     } else if (this.regionInfo.size >= REGION_INFO_CACHE_MAX) {
@@ -1009,19 +1344,20 @@ export class EnsemblService {
 
   /**
    * Length and optional assembly name for one sequence region from
-   * `/info/assembly/:species/:region`, cached per `(species, regionName)` up to
-   * {@link REGION_INFO_CACHE_MAX} entries (LRU). Bounded by {@link REGION_INFO_TIMEOUT_MS}
-   * (capped by the call's remaining deadline) with no retries so an `/info/assembly` outage
-   * never starves primary calls. Logs a warning, caches nothing, and returns `undefined` on
-   * non-cancellation failures or malformed bodies; caller cancellation always propagates.
+   * `/info/assembly/:species/:region`, on `assembly` when given (sent as
+   * `coord_system_version`) and the species' default otherwise, cached per
+   * `(species, regionName, assembly)` up to {@link REGION_INFO_CACHE_MAX} entries (LRU).
+   * A side read through {@link readSecondary}: a failed or malformed read answers
+   * `undefined` and is not cached; caller cancellation propagates.
    */
   async getRegionInfo(
     species: string,
     regionName: string,
     ctx: Context,
+    assembly?: string,
   ): Promise<RegionInfo | undefined> {
     ctx.signal.throwIfAborted();
-    const key = `${species.toLowerCase()}\u0000${regionName}`;
+    const key = regionInfoKey(species, regionName, assembly);
     const cached = this.regionInfo.get(key);
     if (cached) {
       this.regionInfo.delete(key);
@@ -1029,129 +1365,70 @@ export class EnsemblService {
       return cached;
     }
 
-    const callStart = this.callStarts.get(ctx) ?? Date.now();
-    this.callStarts.set(ctx, callStart);
-    const budget = Math.min(
-      REGION_INFO_TIMEOUT_MS,
-      callStart + ENSEMBL_CALL_DEADLINE_MS - Date.now(),
-    );
-    if (budget <= 0) {
-      ctx.log.warning('Region info lookup skipped: call deadline exhausted', {
-        species,
-        region: regionName,
-      });
-      return undefined;
-    }
-
-    const path = `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(regionName)}`;
-    try {
-      const raw = await withRetry(
-        (attempt) => this.fetchJson<unknown>(path, ctx, undefined, attempt),
-        {
-          operation: 'Ensembl region info lookup',
-          signal: ctx.signal,
-          deadlineMs: budget,
-          maxRetries: 0,
-        },
-      );
-      const info = parseRegionInfo(raw);
-      if (!info) {
-        ctx.log.warning('Region info lookup returned unexpected shape', {
-          species,
-          region: regionName,
-        });
-        return undefined;
-      }
-      this.setRegionInfoCache(species, regionName, info);
-      return info;
-    } catch (err) {
-      if (ctx.signal.aborted) throw err;
-      ctx.log.warning('Region info lookup failed', {
-        species,
-        region: regionName,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return undefined;
-    }
+    const params = coordSystemParams(assembly);
+    const path = `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(regionName)}${params.length > 0 ? `?${params.join('&')}` : ''}`;
+    const info = await this.readSecondary('Ensembl region info lookup', ctx, async (attempt) => {
+      const parsed = parseRegionInfo(await this.fetchJson<unknown>(path, ctx, undefined, attempt));
+      if (!parsed) throw unexpectedShape('region_info');
+      return parsed;
+    });
+    if (info) this.setRegionInfoCache(key, info);
+    return info;
   }
 
   /**
-   * Best-effort species lookup for any stable ID (Gene, Transcript, Translation, Exon)
-   * via `/lookup/id/:id`, bounded by {@link REGION_INFO_TIMEOUT_MS} (capped by the call's
-   * remaining deadline) with no retries. Used for optional flank-padding checks so a slow
-   * or failing lookup never starves the primary sequence call. Non-cancellation failures
-   * log a warning and return `undefined`; caller cancellation propagates immediately.
+   * Best-effort species lookup for any stable ID (Gene, Transcript, Translation, Exon) via
+   * `/lookup/id/:id`, for the optional flank-padding check. A side read through
+   * {@link readSecondary}: a failed or malformed read answers `undefined`, so it never
+   * starves the primary sequence call; caller cancellation propagates.
    */
-  async lookupSpeciesById(id: string, ctx: Context): Promise<string | undefined> {
-    ctx.signal.throwIfAborted();
-    const callStart = this.callStarts.get(ctx) ?? Date.now();
-    this.callStarts.set(ctx, callStart);
-    const budget = Math.min(
-      REGION_INFO_TIMEOUT_MS,
-      callStart + ENSEMBL_CALL_DEADLINE_MS - Date.now(),
-    );
-    if (budget <= 0) {
-      ctx.log.warning('Species lookup skipped: call deadline exhausted', { id });
-      return undefined;
-    }
-
+  lookupSpeciesById(id: string, ctx: Context): Promise<string | undefined> {
     const path = `/lookup/id/${encodeURIComponent(unversioned(id))}`;
-    try {
-      const raw = await withRetry(
-        (attempt) => this.fetchJson<unknown>(path, ctx, undefined, attempt),
-        {
-          operation: 'Ensembl species lookup by ID',
-          signal: ctx.signal,
-          deadlineMs: budget,
-          maxRetries: 0,
-        },
-      );
+    return this.readSecondary('Ensembl species lookup by ID', ctx, async (attempt) => {
+      const raw = await this.fetchJson<unknown>(path, ctx, undefined, attempt);
       if (isPlainObject(raw) && typeof raw.species === 'string' && raw.species.length > 0) {
         return raw.species;
       }
-      ctx.log.warning('Species lookup returned unexpected shape', { id });
-      return undefined;
-    } catch (err) {
-      if (ctx.signal.aborted) throw err;
-      ctx.log.warning('Species lookup for flank-padding check failed', {
-        id,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return undefined;
-    }
+      throw unexpectedShape('lookup_record');
+    });
   }
 
   /**
    * Whether Ensembl resolves `name`, an `M` or `chrM` spelling, to the species'
-   * mitochondrion. It answers these names per species and per spelling: the
-   * mitochondrion in Drosophila, an unrelated scaffold or contig in human, mouse, and
-   * C. elegans (a different one between calls), or no region at all. `/info/assembly`
-   * resolves a name as the sequence and overlap endpoints do; the region it lands on is
-   * the mitochondrion when one of its synonyms names one. A verdict is kept for the
-   * process lifetime, and a resolving response seeds the {@link getRegionInfo} cache from
-   * the `length` and `assembly_name` already present. A failing name also carries the
-   * species' mitochondrion when one of its reference regions is recognizably named so —
-   * a lookup that degrades to no name.
+   * mitochondrion on `assembly` (the default when absent). It answers these names per
+   * species, spelling, and assembly: the mitochondrion in Drosophila, an unrelated scaffold
+   * or contig in human, mouse, and C. elegans (a different one between calls), or no region
+   * at all. `/info/assembly` resolves a name as the sequence and overlap endpoints do; the
+   * region it lands on is the mitochondrion when one of its synonyms names one. A verdict is
+   * kept for the process lifetime, and a resolving response seeds the {@link getRegionInfo}
+   * cache for that assembly from the `length` and `assembly_name` already present. On the
+   * default assembly, a failing name also carries what the species' reference regions show
+   * of its mitochondrion: the region named as one, or that none is — a lookup that degrades
+   * to unknown, as does an answer listing no region at all. Ensembl lists reference regions
+   * for the default assembly only, so on another assembly that lookup is not made and the
+   * mitochondrion stays unknown.
    */
   async checkMitochondrionAlias(
     species: string,
     name: string,
     ctx: Context,
+    assembly?: string,
   ): Promise<MitochondrionAliasCheck> {
-    const key = `${species}\u0000${name}`;
+    const key = `${species}\u0000${name}${assembly === undefined ? '' : `\u0000${assembly}`}`;
     let resolves = this.mitochondrionAliases.get(key);
     if (resolves === undefined) {
       try {
+        const params = ['synonyms=1', ...coordSystemParams(assembly)].join('&');
         const raw = assertRegionSynonyms(
           await this.fetchWithRetry<unknown>(
-            `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(name)}?synonyms=1`,
+            `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(name)}?${params}`,
             ctx,
           ),
         );
         resolves = (raw.synonyms ?? []).some((s) => MITOCHONDRION_NAME.test(s?.name ?? ''));
         if (resolves) {
           const info = parseRegionInfo(raw);
-          if (info) this.setRegionInfoCache(species, name, info);
+          if (info) this.setRegionInfoCache(regionInfoKey(species, name, assembly), info);
         }
       } catch (err) {
         if (err instanceof McpError && NO_SLICE.test(err.message)) {
@@ -1163,19 +1440,24 @@ export class EnsemblService {
       this.mitochondrionAliases.set(key, resolves);
     }
     if (resolves) return { resolves };
+    if (assembly !== undefined) return { resolves: false, mitochondrion: { kind: 'unknown' } };
 
     const mitochondrion = await this.getReferenceRegions(species, ctx).then(
-      (regions) => [...regions].find((region) => MITOCHONDRION_NAME.test(region)),
-      (err: unknown) => {
+      (regions): SpeciesMitochondrion => {
+        if (regions.size === 0) return { kind: 'unknown' };
+        const named = [...regions].find((region) => MITOCHONDRION_NAME.test(region));
+        return named === undefined ? { kind: 'none_named' } : { kind: 'named', name: named };
+      },
+      (err: unknown): SpeciesMitochondrion => {
         if (ctx.signal.aborted) throw err;
         ctx.log.warning('Reference region lookup failed', {
           species,
           error: err instanceof Error ? err.message : String(err),
         });
-        return;
+        return { kind: 'unknown' };
       },
     );
-    return { resolves: false, ...(mitochondrion && { mitochondrion }) };
+    return { resolves: false, mitochondrion };
   }
 
   /**
@@ -1297,18 +1579,31 @@ export class EnsemblService {
    * The transcript record for a stable ID that names a transcript, or what Ensembl holds under
    * it instead: `/lookup/id` answers gene, translation, and exon IDs too, and some IDs are
    * shared across types (AT1G01010.1 names a transcript and its translation), so the record's
-   * `object_type` decides, never the ID's form.
+   * `object_type` decides, never the ID's form. With `sideRead`, the lookup only informs another
+   * request: it goes through {@link readSecondary}, answering `undefined` when that read fails,
+   * and a not-found ID gains no archive record.
    */
+  lookupTranscript(id: string, ctx: Context): Promise<TranscriptLookup>;
+  lookupTranscript(
+    id: string,
+    ctx: Context,
+    options: { sideRead: true },
+  ): Promise<TranscriptLookup | undefined>;
   async lookupTranscript(
     id: string,
     ctx: Context,
-  ): Promise<{ kind: 'transcript'; transcript: TranscriptRecord } | OtherObject> {
+    options?: { sideRead: true },
+  ): Promise<TranscriptLookup | undefined> {
     const path = `/lookup/id/${encodeURIComponent(unversioned(id))}`;
-    const raw = assertLookupRecord<RawTranscriptRecord>(
-      await this.fetchWithRetry<unknown>(path, ctx),
-    );
-    return (
-      otherObject(raw, 'Transcript') ?? { kind: 'transcript', transcript: normalizeTranscript(raw) }
+    if (options?.sideRead) {
+      return this.readSecondary('Ensembl transcript check', ctx, async (attempt) =>
+        readTranscriptLookup(await this.fetchJson<unknown>(path, ctx, undefined, attempt)),
+      );
+    }
+    return readTranscriptLookup(
+      await this.fetchWithRetry<unknown>(path, ctx).catch((err: unknown) =>
+        this.rethrowRetired(id, err, ctx),
+      ),
     );
   }
 
@@ -1317,10 +1612,10 @@ export class EnsemblService {
   async getSequenceById(
     id: string,
     type: string,
-    expand5prime: number,
-    expand3prime: number,
+    options: IdSequenceOptions,
     ctx: Context,
   ): Promise<SequenceRecord> {
+    const { expand5prime = 0, expand3prime = 0, mask } = options;
     const params = [`type=${encodeURIComponent(type)}`];
     // Ensembl only honors expansion when type=genomic; it is meaningless for
     // cdna/cds/protein, so gate the params to avoid sending them where the API ignores them.
@@ -1328,22 +1623,30 @@ export class EnsemblService {
       if (expand5prime > 0) params.push(`expand_5prime=${expand5prime}`);
       if (expand3prime > 0) params.push(`expand_3prime=${expand3prime}`);
     }
+    if (mask === 'features') params.push('mask_feature=1');
+    else if (mask) params.push(`mask=${mask}`);
     const path = `/sequence/id/${encodeURIComponent(unversioned(id))}?${params.join('&')}`;
-    const raw = assertSequenceRecord(await this.fetchWithRetry<unknown>(path, ctx));
+    const raw = assertSequenceRecord(
+      await this.fetchWithRetry<unknown>(path, ctx).catch((err: unknown) =>
+        this.rethrowRetired(id, err, ctx),
+      ),
+    );
     return normalizeSequence(raw, type);
   }
 
   async getSequenceByRegion(
     species: string,
     region: string,
-    expand5prime: number,
-    expand3prime: number,
+    options: RegionSequenceOptions,
     ctx: Context,
   ): Promise<SequenceRecord> {
+    const { expand5prime = 0, expand3prime = 0, mask, assembly } = options;
     let path = `/sequence/region/${encodeURIComponent(species)}/${encodeURIComponent(region)}`;
     const params: string[] = [];
     if (expand5prime > 0) params.push(`expand_5prime=${expand5prime}`);
     if (expand3prime > 0) params.push(`expand_3prime=${expand3prime}`);
+    if (mask) params.push(`mask=${mask}`);
+    params.push(...coordSystemParams(assembly));
     if (params.length > 0) path += `?${params.join('&')}`;
     const raw = assertSequenceRecord(await this.fetchWithRetry<unknown>(path, ctx));
     return normalizeSequence(raw, 'genomic');
@@ -1351,16 +1654,22 @@ export class EnsemblService {
 
   // --- Overlap/region ---
 
+  /**
+   * Features overlapping a region, on `assembly` when given (sent as `coord_system_version`:
+   * Ensembl places its current gene models on that assembly) and the default otherwise.
+   */
   async queryRegion(
     species: string,
     region: string,
     features: string[],
     biotype: string | undefined,
     ctx: Context,
+    assembly?: string,
   ): Promise<OverlapFeature[]> {
     const featureParams = features.map((f) => `feature=${encodeURIComponent(f)}`).join('&');
     let path = `/overlap/region/${encodeURIComponent(species)}/${encodeURIComponent(region)}?${featureParams}`;
     if (biotype) path += `&biotype=${encodeURIComponent(biotype)}`;
+    for (const param of coordSystemParams(assembly)) path += `&${param}`;
     const raw = assertArray<RawOverlapFeature>(await this.fetchWithRetry<unknown>(path, ctx));
     return raw.map(normalizeOverlapFeature);
   }
@@ -1368,24 +1677,119 @@ export class EnsemblService {
   // --- Assembly ---
 
   /**
-   * Plain default assembly name for a species (GRCh38, not the patch-level
-   * GRCh38.p14), matching the per-feature `assembly_name` overlap rows carry.
+   * A species' `/info/assembly/:species` answer, read once per process. An answer that names
+   * no default assembly or lists no top-level region is malformed (every species has both),
+   * so it is used for this call but not kept.
    */
-  async getDefaultAssemblyName(species: string, ctx: Context): Promise<string> {
-    const cached = this.defaultAssemblies.get(species);
+  private async getAssemblyInfo(species: string, ctx: Context): Promise<AssemblyInfo> {
+    const cached = this.assemblies.get(species);
     if (cached) return cached;
     const raw = assertPlainObject(
       await this.fetchWithRetry<unknown>(`/info/assembly/${encodeURIComponent(species)}`, ctx),
       'assembly_object',
     ) as RawAssemblyInfo;
-    const name = raw.default_coord_system_version;
-    if (!name) {
+    const defaultName =
+      typeof raw.default_coord_system_version === 'string' && raw.default_coord_system_version
+        ? raw.default_coord_system_version
+        : undefined;
+    const versions = Array.isArray(raw.coord_system_versions)
+      ? raw.coord_system_versions.filter((v): v is string => typeof v === 'string' && v.length > 0)
+      : [];
+    const topLevelRegions = new Set(
+      (Array.isArray(raw.top_level_region) ? raw.top_level_region : []).flatMap((region) =>
+        typeof region?.name === 'string' && region.name ? [region.name] : [],
+      ),
+    );
+    const info: AssemblyInfo = { ...(defaultName && { defaultName }), versions, topLevelRegions };
+    if (defaultName && topLevelRegions.size > 0) this.assemblies.set(species, info);
+    return info;
+  }
+
+  /**
+   * Reference top-level region names for a species, from the cached assembly read. Ensembl
+   * lists them for the default assembly only, whatever `coord_system_version` asks.
+   */
+  async getReferenceRegions(species: string, ctx: Context): Promise<Set<string>> {
+    return (await this.getAssemblyInfo(species, ctx)).topLevelRegions;
+  }
+
+  /**
+   * Plain default assembly name for a species (GRCh38, not the patch-level
+   * GRCh38.p14), matching the per-feature `assembly_name` overlap rows carry.
+   */
+  async getDefaultAssemblyName(species: string, ctx: Context): Promise<string> {
+    const { defaultName } = await this.getAssemblyInfo(species, ctx);
+    if (!defaultName) {
       throw serviceUnavailable('Ensembl assembly info carried no default_coord_system_version.', {
         species,
       });
     }
-    this.defaultAssemblies.set(species, name);
-    return name;
+    return defaultName;
+  }
+
+  /**
+   * The assembly names a species' coordinates can be given on, from the cached assembly
+   * read. An answer listing no `coord_system_versions` cannot check a name: it fails the call
+   * and is dropped, so the next call reads again.
+   */
+  async getAssemblyNames(species: string, ctx: Context): Promise<AssemblyNames> {
+    const { defaultName, versions } = await this.getAssemblyInfo(species, ctx);
+    if (!defaultName || versions.length === 0) {
+      this.assemblies.delete(species);
+      throw unexpectedShape('assembly_object');
+    }
+    return { defaultName, versions };
+  }
+
+  /**
+   * Where a region on assembly `from` lies on assembly `to`, as `/map` aligns it: one segment
+   * per gap-free piece, none where nothing aligns. `/map` reads a sequence-region name only as
+   * the assembly lists it, where every other endpoint also takes a UCSC `chr` prefix, so a
+   * `chr`-prefixed name it refuses is asked again without the prefix. The side-read form goes
+   * through {@link readSecondary}, answering `undefined` when the read fails.
+   */
+  mapRegion(
+    species: string,
+    from: string,
+    region: RegionToMap,
+    to: string,
+    ctx: Context,
+  ): Promise<MappedSegment[]>;
+  mapRegion(
+    species: string,
+    from: string,
+    region: RegionToMap,
+    to: string,
+    ctx: Context,
+    options: { sideRead: true },
+  ): Promise<MappedSegment[] | undefined>;
+  mapRegion(
+    species: string,
+    from: string,
+    region: RegionToMap,
+    to: string,
+    ctx: Context,
+    options?: { sideRead: true },
+  ): Promise<MappedSegment[] | undefined> {
+    const pathFor = (name: string) =>
+      `/map/${encodeURIComponent(species)}/${encodeURIComponent(from)}/${encodeURIComponent(`${name}:${region.start}..${region.end}`)}/${encodeURIComponent(to)}`;
+    const request = async (fetch: (path: string) => Promise<unknown>) => {
+      try {
+        return parseMapSegments(await fetch(pathFor(region.chromosome)));
+      } catch (err) {
+        const bare = region.chromosome.slice(3);
+        const prefixed = region.chromosome.slice(0, 3).toLowerCase() === 'chr' && bare.length > 0;
+        const refused = err instanceof McpError && err.message.startsWith(MAP_NO_SLICE);
+        if (!prefixed || !refused) throw err;
+        return parseMapSegments(await fetch(pathFor(bare)));
+      }
+    };
+    if (options?.sideRead) {
+      return this.readSecondary('Ensembl assembly map', ctx, (attempt) =>
+        request((path) => this.fetchJson<unknown>(path, ctx, undefined, attempt)),
+      );
+    }
+    return request((path) => this.fetchWithRetry<unknown>(path, ctx));
   }
 
   // --- VEP ---
@@ -1440,64 +1844,46 @@ export class EnsemblService {
   }
 
   /**
-   * Best-effort names for returned homologs: {@link SYMBOL_LOOKUP_CHUNK} IDs a request,
-   * {@link SYMBOL_LOOKUP_CONCURRENCY} requests at a time, every request sharing one
-   * {@link SYMBOL_LOOKUP_BUDGET_MS} budget bounded by the original call's remaining deadline.
-   * A failed request starts no further one; names already answered are kept. Primary rows
-   * never depend on this lookup; only caller cancellation escapes.
+   * Best-effort names for returned homologs, read through {@link readSecondary}:
+   * {@link SYMBOL_LOOKUP_CHUNK} IDs a request, {@link SYMBOL_LOOKUP_CONCURRENCY} requests at a
+   * time, every request sharing its one budget. A failed request starts no further one; names
+   * already answered are kept. Primary rows never depend on this lookup; only caller
+   * cancellation escapes.
    */
   async getHomologyTargetSymbols(ids: string[], ctx: Context): Promise<Map<string, string>> {
     ctx.signal.throwIfAborted();
     const names = new Map<string, string>();
     const distinct = [...new Set(ids)];
     if (!distinct.length) return names;
-    const callStart = this.callStarts.get(ctx) ?? Date.now();
-    const budget = Math.min(
-      SYMBOL_LOOKUP_BUDGET_MS,
-      callStart + ENSEMBL_CALL_DEADLINE_MS - Date.now(),
+    await this.readSecondary(
+      'Ensembl homology symbol enrichment',
+      ctx,
+      async (attempt) => {
+        const pending = Array.from(
+          { length: Math.ceil(distinct.length / SYMBOL_LOOKUP_CHUNK) },
+          (_, i) => distinct.slice(i * SYMBOL_LOOKUP_CHUNK, (i + 1) * SYMBOL_LOOKUP_CHUNK),
+        );
+        const worker = async () => {
+          for (let chunk = pending.shift(); chunk !== undefined; chunk = pending.shift()) {
+            await this.fetchDisplayNamesBatch(chunk, ctx, attempt, names);
+          }
+        };
+        // Every worker settles before the attempt does, so no request outlives the lookup.
+        const settled = await Promise.allSettled(
+          Array.from({ length: Math.min(SYMBOL_LOOKUP_CONCURRENCY, pending.length) }, () =>
+            worker().catch((err: unknown) => {
+              pending.length = 0;
+              throw err;
+            }),
+          ),
+        );
+        const failure = settled.find(
+          (result): result is PromiseRejectedResult => result.status === 'rejected',
+        );
+        if (failure) throw failure.reason;
+      },
+      'debug',
     );
-    if (budget <= 0) return names;
-    try {
-      await withRetry(
-        async (attempt) => {
-          const pending = Array.from(
-            { length: Math.ceil(distinct.length / SYMBOL_LOOKUP_CHUNK) },
-            (_, i) => distinct.slice(i * SYMBOL_LOOKUP_CHUNK, (i + 1) * SYMBOL_LOOKUP_CHUNK),
-          );
-          const worker = async () => {
-            for (let chunk = pending.shift(); chunk !== undefined; chunk = pending.shift()) {
-              await this.fetchDisplayNamesBatch(chunk, ctx, attempt, names);
-            }
-          };
-          // Every worker settles before the attempt does, so no request outlives the lookup.
-          const settled = await Promise.allSettled(
-            Array.from({ length: Math.min(SYMBOL_LOOKUP_CONCURRENCY, pending.length) }, () =>
-              worker().catch((err: unknown) => {
-                pending.length = 0;
-                throw err;
-              }),
-            ),
-          );
-          const failure = settled.find(
-            (result): result is PromiseRejectedResult => result.status === 'rejected',
-          );
-          if (failure) throw failure.reason;
-        },
-        {
-          operation: 'Ensembl homology symbol enrichment',
-          signal: ctx.signal,
-          deadlineMs: budget,
-          maxRetries: 0,
-        },
-      );
-    } catch (err) {
-      if (ctx.signal.aborted) throw err;
-      ctx.log.debug('Homology symbol lookup incomplete', {
-        resolved: names.size,
-        requested: distinct.length,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
     return names;
   }
 
@@ -1620,8 +2006,9 @@ export class EnsemblService {
   }
 
   /**
-   * One best-effort `POST /lookup/id` to attach current gene display names to ambiguous
-   * homology candidates. Non-cancellation failures degrade to bare IDs; cancellation aborts.
+   * One best-effort `POST /lookup/id`, through {@link readSecondary}, to attach current gene
+   * display names to ambiguous homology candidates. Non-cancellation failures degrade to bare
+   * IDs; cancellation aborts.
    */
   private async lookupCandidateDisplayNames(
     ids: string[],
@@ -1630,26 +2017,12 @@ export class EnsemblService {
     ctx.signal.throwIfAborted();
     const names = new Map<string, string>();
     if (!ids.length) return names;
-    const callStart = this.callStarts.get(ctx) ?? Date.now();
-    const budget = Math.min(
-      SYMBOL_LOOKUP_BUDGET_MS,
-      callStart + ENSEMBL_CALL_DEADLINE_MS - Date.now(),
+    await this.readSecondary(
+      'Ensembl homology candidate name lookup',
+      ctx,
+      (attempt) => this.fetchDisplayNamesBatch(ids, ctx, attempt, names),
+      'debug',
     );
-    if (budget <= 0) return names;
-    try {
-      await withRetry((attempt) => this.fetchDisplayNamesBatch(ids, ctx, attempt, names), {
-        operation: 'Ensembl homology candidate name lookup',
-        signal: ctx.signal,
-        deadlineMs: budget,
-        maxRetries: 0,
-      });
-    } catch (err) {
-      if (ctx.signal.aborted) throw err;
-      ctx.log.debug('Homology candidate name lookup failed', {
-        requested: ids.length,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
     return names;
   }
 
@@ -1746,7 +2119,11 @@ export class EnsemblService {
     // pan-taxonomic comparison answers {"data":[]} for a gene outside its trees; the GenomeDB
     // miss before it already showed the gene is in the source species.
     if (!raw.data?.length && !comparison) {
-      throw notFound(`Gene ID "${id}" not found in ${species}.`, { reason: 'not_found' });
+      return this.rethrowRetired(
+        id,
+        notFound(`Gene ID "${id}" not found in ${species}.`, { reason: 'not_found' }),
+        ctx,
+      );
     }
     return { ...normalizeHomology(raw, queryId), ...(comparison && { comparison }) };
   }
@@ -1764,8 +2141,34 @@ export class EnsemblService {
     if (dbname) params.set('external_db', dbname);
     if (allLevels) params.set('all_levels', '1');
     if (params.size) path += `?${params}`;
-    const raw = assertArray<RawXrefEntry>(await this.fetchWithRetry<unknown>(path, ctx));
+    const raw = assertArray<RawXrefEntry>(
+      await this.fetchWithRetry<unknown>(path, ctx).catch((err: unknown) =>
+        this.rethrowRetired(id, err, ctx),
+      ),
+    );
     return raw.map(normalizeXref);
+  }
+
+  /**
+   * How `dbname` compares with Ensembl's external database names (see {@link ExternalDbMatch}),
+   * or undefined when the list cannot be read. The list is read once per process through
+   * {@link readSecondary}; a failed or malformed read is not kept, so a later call reads again.
+   */
+  async matchExternalDb(dbname: string, ctx: Context): Promise<ExternalDbMatch | undefined> {
+    if (!this.externalDbs) {
+      const read = await this.readSecondary(
+        'Ensembl external database list read',
+        ctx,
+        async (attempt) =>
+          parseExternalDbs(
+            await this.fetchJson<unknown>(EXTERNAL_DBS_PATH, ctx, undefined, attempt),
+          ),
+      );
+      // Assigned after the await: a concurrent call may have kept a list meanwhile, which a
+      // failed read here must not replace.
+      this.externalDbs ??= read;
+    }
+    return this.externalDbs && matchExternalDb(dbname, this.externalDbs);
   }
 
   // --- Species ---

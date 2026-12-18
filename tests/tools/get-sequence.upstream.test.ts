@@ -16,6 +16,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ensemblGetSequence } from '@/mcp-server/tools/definitions/get-sequence.tool.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
+import { RETIRED_GENE } from '../helpers/archive-entries.js';
 import { readMarkdownText } from '../helpers/read-markdown.js';
 
 const SEQUENCE_ID = /^https:\/\/rest\.ensembl\.org\/sequence\/id\//;
@@ -42,6 +43,12 @@ function textOf(result: Awaited<ReturnType<typeof runToolContract>>): string {
 
 const recoveryFor = (reason: string) =>
   ensemblGetSequence.errors!.find((e) => e.reason === reason)!.recovery;
+
+const ARCHIVE_ID = 'https://rest.ensembl.org/archive/id';
+
+/** Ensembl's `POST /archive/id` a stable-ID miss reads: `entries`, or null when it knows none (issue #98). */
+const routeArchive = (entries: unknown[] | null = null) =>
+  http.route({ method: 'POST', match: ARCHIVE_ID, respond: () => Response.json(entries) });
 
 let http: FetchMockHarness;
 
@@ -226,12 +233,56 @@ describe('ensembl_get_sequence region syntax and error mapping', () => {
       match: SEQUENCE_ID,
       respond: () => Response.json({ error: "ID 'ENSG99999999999' not found" }, { status: 400 }),
     });
+    routeArchive(null);
     const result = await runToolContract(ensemblGetSequence, { id: 'ENSG99999999999' });
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
-      error: { code: -32001, data: { reason: 'not_found' } },
+      error: {
+        code: -32001,
+        message: 'ID ENSG99999999999 not found in Ensembl.',
+        data: { reason: 'not_found', recovery: { hint: recoveryFor('not_found') } },
+      },
     });
-    expect(http.calls).toHaveLength(1);
+    expect(
+      (result.structuredContent as { error: { data: Record<string, unknown> } }).error.data,
+    ).not.toHaveProperty('retired');
+    // The sequence request, then the archive read every stable-ID miss makes (issue #98).
+    expect(http.calls.map((c) => c.request.url)).toEqual([
+      'https://rest.ensembl.org/sequence/id/ENSG99999999999?type=genomic',
+      ARCHIVE_ID,
+    ]);
+  });
+
+  it('fails a retired stable ID as not_found naming its release and replacement (issue #98)', async () => {
+    http.route({
+      match: SEQUENCE_ID,
+      respond: () => Response.json({ error: "ID 'ENSG00000238009' not found" }, { status: 400 }),
+    });
+    routeArchive([RETIRED_GENE]);
+    const result = await runToolContract(ensemblGetSequence, { id: 'ENSG00000238009.6' });
+    const message =
+      'ENSG00000238009.6 is retired: last seen in Ensembl release 112 as ENSG00000238009.7. Possible replacement: ENSG00000241860 (score 0.99).';
+    const hint =
+      "Retry with ENSG00000241860, the replacement Ensembl's ID mapping proposes, after confirming it is the intended feature.";
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32001,
+        message,
+        data: {
+          reason: 'not_found',
+          retired: {
+            lastRelease: 112,
+            latest: 'ENSG00000238009.7',
+            possibleReplacements: [{ id: 'ENSG00000241860', score: 0.99 }],
+          },
+          recovery: { hint },
+        },
+      },
+    });
+    const text = readMarkdownText(textOf(result));
+    expect(text).toContain(message);
+    expect(text).toContain(hint);
+    expect(await http.calls[1]!.request.clone().json()).toEqual({ id: ['ENSG00000238009'] });
   });
 });
 
@@ -760,20 +811,23 @@ describe('ensembl_get_sequence mitochondrion names (issue #39)', () => {
     expect(http.calls).toHaveLength(2);
   });
 
-  it('rejects chrM where no reference region is recognizably the mitochondrion', async () => {
+  /** Plasmodium's mitochondrion is Pf3D7_MIT_v3, a name the recognizer does not read as one. */
+  it('rejects chrM where no reference region is named as a mitochondrion, saying so instead of offering MT', async () => {
     routeEnsembl();
     const result = await runToolContract(ensemblGetSequence, {
       id: 'chrM:1-20',
       species: 'plasmodium_falciparum',
     });
+    const hint =
+      "The species' assembly may hold no mitochondrial sequence, or name it otherwise: where it holds one, ensembl_lookup_gene reports its name as the chromosome of a mitochondrially encoded gene.";
     expect(result.structuredContent).toMatchObject({
-      error: { code: -32007, data: { reason: 'invalid_region' } },
+      error: { code: -32007, data: { reason: 'invalid_region', recovery: { hint } } },
     });
     const text = textOf(result);
     expect(text).toContain(
-      'Ensembl does not resolve chrM to the mitochondrion for plasmodium_falciparum',
+      'Ensembl does not resolve chrM to the mitochondrion for plasmodium_falciparum: it answers with an unrelated sequence region or none. None of the reference regions Ensembl lists for plasmodium_falciparum is named as a mitochondrion',
     );
-    expect(text).toContain('MtDNA');
+    expect(text).not.toContain('in vertebrates');
     expect(http.calls).toHaveLength(2);
   });
 
@@ -1072,6 +1126,333 @@ describe('ensembl_get_sequence windows through the service (issue #19)', () => {
   });
 });
 
+describe('ensembl_get_sequence masking (issue #96)', () => {
+  const LOOKUP_ID = /^https:\/\/rest\.ensembl\.org\/lookup\/id\//;
+  const urls = () => http.calls.map((c) => c.request.url);
+  const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    (result.structuredContent as { notice?: string }).notice;
+
+  /** TP53-201's cdna as Ensembl 116 masks it with mask_feature=1: 142 UTR, 1,182 coding, 1,188 UTR bases. */
+  const cdna = dna(2512, 11);
+  const cdnaFeatures = `${cdna.slice(0, 142).toLowerCase()}${cdna.slice(142, 1324)}${cdna.slice(1324).toLowerCase()}`;
+  /** 17:7687235-7687305 as Ensembl 116 returns it with mask=soft and mask=hard. */
+  const regionSoft = 'AAGCTTCCATcccactcacccccaaactcgctaagtccccactgccccacccccagccccaGCGATTTTCC';
+  const regionHard = 'AAGCTTCCATNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNGCGATTTTCC';
+
+  /** `/lookup/id` as Ensembl answers it: the record's object_type, or not found. */
+  function routeLookup(objectTypes: Record<string, string>) {
+    http.route({
+      match: LOOKUP_ID,
+      respond: (request) => {
+        const id = decodeURIComponent(new URL(request.url).pathname.split('/').pop() ?? '');
+        const objectType = objectTypes[id];
+        return objectType
+          ? Response.json({ id, object_type: objectType, species: 'homo_sapiens' })
+          : Response.json({ error: `ID '${id}' not found` }, { status: 400 });
+      },
+    });
+  }
+
+  /** `/sequence/id`, refusing both masking modes together as Ensembl does. */
+  function routeSequence(seq: string, molecule = 'dna') {
+    http.route({
+      match: SEQUENCE_ID,
+      respond: (request) => {
+        const params = new URL(request.url).searchParams;
+        if (params.has('mask') && params.has('mask_feature')) {
+          return Response.json(
+            { error: 'You cannot mask both repeats and features on the same sequence' },
+            { status: 400 },
+          );
+        }
+        const id = decodeURIComponent(new URL(request.url).pathname.split('/').pop() ?? '');
+        return Response.json({ id, molecule, version: 9, seq });
+      },
+    });
+  }
+
+  it("sends features for a transcript's cdna after one /lookup/id, keeping Ensembl's casing on both surfaces", async () => {
+    routeLookup({ ENST00000269305: 'Transcript' });
+    routeSequence(cdnaFeatures);
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000269305',
+      type: 'cdna',
+      mask: 'features',
+      max_length: 0,
+    });
+    expect(result.isError).toBeUndefined();
+    expect(urls()).toEqual([
+      'https://rest.ensembl.org/lookup/id/ENST00000269305',
+      'https://rest.ensembl.org/sequence/id/ENST00000269305?type=cdna&mask_feature=1',
+    ]);
+    expect(result.structuredContent).toMatchObject({ seq: cdnaFeatures, length: 2512 });
+    expect(noticeOf(result)).toBeUndefined();
+    expect(readMarkdownText(textOf(result))).toContain(cdnaFeatures);
+  });
+
+  it("sends features with flanks for a transcript's genomic sequence", async () => {
+    const genomic = `${dna(134, 2)}${dna(500, 3).toLowerCase()}${dna(122, 4)}`;
+    routeLookup({ ENST00000269305: 'Transcript' });
+    routeSequence(genomic);
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000269305.9',
+      mask: 'features',
+      expand_5prime: 20,
+      expand_3prime: 20,
+    });
+    expect(urls()).toEqual([
+      'https://rest.ensembl.org/lookup/id/ENST00000269305',
+      'https://rest.ensembl.org/sequence/id/ENST00000269305?type=genomic&expand_5prime=20&expand_3prime=20&mask_feature=1',
+    ]);
+    expect(result.structuredContent).toMatchObject({ seq: genomic, length: 756 });
+    expect(noticeOf(result)).toBeUndefined();
+  });
+
+  it.each([
+    ['ENSG00000141510', 'Gene'],
+    ['ENSE00003625790', 'Exon'],
+  ])('sends no feature mask for %s (%s), and says so on both surfaces', async (id, objectType) => {
+    routeLookup({ [id]: objectType });
+    routeSequence(cdna);
+    const result = await runToolContract(ensemblGetSequence, { id, mask: 'features' });
+    expect(result.isError).toBeUndefined();
+    expect(urls()).toEqual([
+      `https://rest.ensembl.org/lookup/id/${id}`,
+      `https://rest.ensembl.org/sequence/id/${id}?type=genomic`,
+    ]);
+    const notice = noticeOf(result) ?? '';
+    expect(notice).toContain(
+      `mask "features" was not applied: ${id} is an Ensembl ${objectType}, and feature masking needs a transcript ID (ENST…), so the sequence is returned unmasked.`,
+    );
+    expect(notice).toContain('canonicalTranscript from ensembl_lookup_gene');
+    expect(readMarkdownText(textOf(result))).toContain(notice);
+  });
+
+  it.each([
+    ['cds', 'dna'],
+    ['protein', 'protein'],
+  ] as const)('sends no feature mask and no lookup for type %s', async (type, molecule) => {
+    routeSequence(cdna.slice(0, 30), molecule);
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000269305',
+      type,
+      mask: 'features',
+    });
+    expect(result.isError).toBeUndefined();
+    expect(urls()).toEqual([`https://rest.ensembl.org/sequence/id/ENST00000269305?type=${type}`]);
+    expect(noticeOf(result)).toContain(
+      `mask "features" was not applied: it marks the exons of a transcript's genomic or cdna sequence, so the ${type} sequence is returned unmasked.`,
+    );
+  });
+
+  it('sends no feature mask and no lookup for a region, and says so', async () => {
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () =>
+        Response.json({
+          id: 'chromosome:GRCh38:17:7687235:7687305:1',
+          seq: regionSoft.toUpperCase(),
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: '17:7687235-7687305',
+      species: 'homo_sapiens',
+      mask: 'features',
+    });
+    expect(urls()).toEqual([
+      'https://rest.ensembl.org/sequence/region/homo_sapiens/17%3A7687235-7687305',
+    ]);
+    expect(noticeOf(result)).toContain('mask "features" was not applied');
+    expect(noticeOf(result)).toContain('a region is returned unmasked');
+  });
+
+  it.each([
+    ['soft', regionSoft],
+    ['hard', regionHard],
+  ] as const)("sends mask=%s for a region and returns Ensembl's sequence", async (mask, seq) => {
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () => Response.json({ id: 'chromosome:GRCh38:17:7687235:7687305:1', seq }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:17:7687235-7687305',
+      mask,
+    });
+    expect(urls()).toEqual([
+      `https://rest.ensembl.org/sequence/region/homo_sapiens/17%3A7687235-7687305?mask=${mask}`,
+    ]);
+    expect(result.structuredContent).toMatchObject({ seq, length: 71 });
+    expect(noticeOf(result)).toBeUndefined();
+    expect(readMarkdownText(textOf(result))).toContain(seq);
+  });
+
+  it("sends mask=hard for a stable ID's genomic sequence, with no lookup", async () => {
+    routeSequence(regionHard);
+    await runToolContract(ensemblGetSequence, { id: 'ENSG00000141510', mask: 'hard' });
+    expect(urls()).toEqual([
+      'https://rest.ensembl.org/sequence/id/ENSG00000141510?type=genomic&mask=hard',
+    ]);
+  });
+
+  it.each([
+    ['soft', 'cdna'],
+    ['hard', 'cds'],
+    ['soft', 'protein'],
+  ] as const)('sends no mask=%s for type %s, and says so', async (mask, type) => {
+    routeSequence(cdna.slice(0, 30), type === 'protein' ? 'protein' : 'dna');
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000269305',
+      type,
+      mask,
+    });
+    expect(urls()).toEqual([`https://rest.ensembl.org/sequence/id/ENST00000269305?type=${type}`]);
+    expect(noticeOf(result)).toBe(
+      `mask "${mask}" was not applied: Ensembl masks repeats only in genomic sequence, so the ${type} sequence is returned unmasked.`,
+    );
+  });
+
+  it.each([
+    [{ id: 'ENST00000269305', type: 'cdna' }, '/sequence/id/ENST00000269305?type=cdna'],
+    [
+      { id: '17:7687235-7687305', species: 'homo_sapiens' },
+      '/sequence/region/homo_sapiens/17%3A7687235-7687305',
+    ],
+  ] as const)('treats mask "" as omitted for %j', async (args, path) => {
+    routeSequence(cdna);
+    http.route({
+      match: SEQUENCE_REGION,
+      respond: () =>
+        Response.json({
+          id: 'chromosome:GRCh38:17:7687235:7687305:1',
+          seq: regionSoft.toUpperCase(),
+        }),
+    });
+    const blank = await runToolContract(ensemblGetSequence, { ...args, mask: '' });
+    const omitted = await runToolContract(ensemblGetSequence, args);
+    expect(blank.isError).toBeUndefined();
+    expect(urls()).toEqual([`https://rest.ensembl.org${path}`, `https://rest.ensembl.org${path}`]);
+    expect(blank.structuredContent).toEqual(omitted.structuredContent);
+  });
+
+  it('advertises mask as soft, hard, or features, with a blank tolerated', () => {
+    const schema = ensemblGetSequence.input['~standard'].jsonSchema.input({
+      target: 'draft-2020-12',
+    }) as { properties: Record<string, { anyOf?: unknown[] }> };
+    expect(schema.properties.mask?.anyOf).toEqual([
+      expect.objectContaining({ enum: ['soft', 'hard', 'features'] }),
+      expect.objectContaining({ const: '' }),
+    ]);
+  });
+
+  it('degrades to the unmasked sequence in one unretried check when the transcript check fails', async () => {
+    http.route({
+      match: LOOKUP_ID,
+      respond: () => new Response('<html>503 Service Unavailable</html>', { status: 503 }),
+    });
+    routeSequence(cdna);
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000269305',
+      type: 'cdna',
+      mask: 'features',
+      max_length: 0,
+    });
+    expect(result.isError).toBeUndefined();
+    expect(urls()).toEqual([
+      'https://rest.ensembl.org/lookup/id/ENST00000269305',
+      'https://rest.ensembl.org/sequence/id/ENST00000269305?type=cdna',
+    ]);
+    expect(result.structuredContent).toMatchObject({ seq: cdna, length: 2512 });
+    expect(noticeOf(result)).toBe(
+      'mask "features" was not applied: Ensembl did not confirm that ENST00000269305 is a transcript, so the sequence is returned unmasked. Call again to apply it.',
+    );
+  });
+
+  it('keeps not_found from the sequence request when the transcript check misses the ID too', async () => {
+    routeLookup({});
+    http.route({
+      match: SEQUENCE_ID,
+      respond: () => Response.json({ error: "ID 'ENST99999999999' not found" }, { status: 400 }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENST99999999999',
+      mask: 'features',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: -32001, data: { reason: 'not_found' } },
+    });
+    // The sequence miss then reads the archive, as every stable-ID miss does (issue #98).
+    expect(urls()).toEqual([
+      'https://rest.ensembl.org/lookup/id/ENST99999999999',
+      'https://rest.ensembl.org/sequence/id/ENST99999999999?type=genomic',
+      ARCHIVE_ID,
+    ]);
+  });
+
+  it('propagates a cancellation during the transcript check, with no sequence request', async () => {
+    const controller = new AbortController();
+    let lookupSignal: AbortSignal | undefined;
+    http.route({
+      match: LOOKUP_ID,
+      respond: (request) => {
+        lookupSignal = request.signal;
+        controller.abort();
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      },
+    });
+    const ctx = createMockContext({ errors: ensemblGetSequence.errors, signal: controller.signal });
+    const input = ensemblGetSequence.input.parse({ id: 'ENST00000269305', mask: 'features' });
+    await expect(ensemblGetSequence.handler(input, ctx)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(lookupSignal?.aborted).toBe(true);
+    expect(urls()).toEqual(['https://rest.ensembl.org/lookup/id/ENST00000269305']);
+  });
+
+  it('windows a masked sequence like any other, and joins a not-applied mask into the one notice', async () => {
+    routeLookup({ ENST00000269305: 'Transcript' });
+    routeSequence(cdnaFeatures);
+    const masked = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000269305',
+      type: 'cdna',
+      mask: 'features',
+      offset: 100,
+      max_length: 100,
+    });
+    expect(masked.structuredContent).toMatchObject({
+      seq: cdnaFeatures.slice(100, 200),
+      length: 2512,
+      offset: 100,
+      truncated: true,
+      nextOffset: 200,
+    });
+    expect(noticeOf(masked)).not.toContain('mask');
+
+    const unapplied = await runToolContract(ensemblGetSequence, {
+      id: 'ENST00000269305',
+      type: 'cdna',
+      mask: 'soft',
+      max_length: 100,
+    });
+    const notice = noticeOf(unapplied) ?? '';
+    expect(notice).toMatch(/^mask "soft" was not applied: .+ Showing 100 of 2,512 characters/);
+    expect(readMarkdownText(textOf(unapplied))).toContain(notice);
+  });
+
+  it('states every mode, its scope, and its casing on the input, seq, notice, and tool descriptions', () => {
+    const maskDescription = ensemblGetSequence.input.shape.mask.description ?? '';
+    for (const term of ['soft', 'hard', 'features', 'genomic', 'cdna', 'transcript']) {
+      expect(maskDescription).toContain(term);
+    }
+    const seqDescription = ensemblGetSequence.output.shape.seq.description ?? '';
+    expect(seqDescription).toContain('mask soft');
+    expect(seqDescription).toContain('mask hard');
+    expect(seqDescription).toContain('mask features');
+    expect(seqDescription).toContain('expand_5prime/expand_3prime flanks are uppercase');
+    expect(ensemblGetSequence.description).toContain('mask');
+    expect(ensemblGetSequence.enrichment?.notice?.description).toContain('mask');
+  });
+});
+
 describe('ensembl_get_sequence resolved version (issue #87)', () => {
   it('returns numeric version on both surfaces for a versioned stable ID (captured Ensembl 116)', async () => {
     http.route({
@@ -1210,12 +1591,17 @@ describe('ensembl_get_sequence exon cds/protein type_mismatch (issue #90)', () =
       match: SEQUENCE_ID,
       respond: () => Response.json({ error }, { status: 400 }),
     });
+    routeArchive(null);
     const result = await runToolContract(ensemblGetSequence, { id, type: 'protein' });
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: { code: -32001, data: { reason: 'not_found' } },
     });
-    expect(http.calls).toHaveLength(1);
+    // The sequence request, then the archive read every stable-ID miss makes (issue #98).
+    expect(http.calls.map((c) => c.request.url)).toEqual([
+      expect.stringMatching(SEQUENCE_ID),
+      ARCHIVE_ID,
+    ]);
   });
 
   it('matches worst-case exon refusal shapes in linear time (5k to 320k)', async () => {
@@ -1736,5 +2122,150 @@ describe('ensembl_get_sequence clipped intervals, N-padding, and zero-end guard 
       name: 'AbortError',
     });
     expect(lookupSignal?.aborted).toBe(true);
+  });
+});
+
+describe('ensembl_get_sequence on another assembly (issue #100)', () => {
+  const ASSEMBLY_SPECIES = /^https:\/\/rest\.ensembl\.org\/info\/assembly\/[^/?]+$/;
+  const urls = () => http.calls.map((c) => c.request.url.replace('https://rest.ensembl.org', ''));
+  const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    (result.structuredContent as { notice?: string }).notice;
+  const HUMAN_ASSEMBLY = {
+    default_coord_system_version: 'GRCh38',
+    coord_system_versions: ['GRCh38', 'GRCh37', 'NCBI36', 'NCBI35', 'NCBI34'],
+    top_level_region: [{ name: '7' }, { name: '13' }, { name: 'MT' }],
+  };
+  /** BRAF V600's GRCh37 neighborhood as `/sequence/region` serves it (Ensembl 116). */
+  const BRAF_ON_37 = {
+    id: 'chromosome:GRCh37:7:140453130:140453140:1',
+    molecule: 'dna',
+    seq: 'GATTTCACTGT',
+  };
+  const BRAF_REGION = encodeURIComponent('7:140453130-140453140');
+
+  it('reads hg19 as GRCh37: the GRCh37 bases, an id naming GRCh37, and the normalization notice', async () => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: () => Response.json(HUMAN_ASSEMBLY) },
+      { match: SEQUENCE_REGION, respond: () => Response.json(BRAF_ON_37) },
+    );
+    const result = await runToolContract(ensemblGetSequence, {
+      id: '7:140453130-140453140',
+      species: 'homo_sapiens',
+      assembly: 'hg19',
+    });
+    expect(result.structuredContent).toMatchObject({
+      id: 'chromosome:GRCh37:7:140453130:140453140:1',
+      seq: 'GATTTCACTGT',
+      length: 11,
+    });
+    const notice =
+      'Read assembly hg19 as GRCh37, the Ensembl name for the same chromosome coordinates.';
+    expect(noticeOf(result)).toBe(notice);
+    expect(readMarkdownText(textOf(result))).toContain(notice);
+    expect(urls()).toEqual([
+      '/info/assembly/homo_sapiens',
+      `/sequence/region/homo_sapiens/${BRAF_REGION}?coord_system_version=GRCh37`,
+    ]);
+  });
+
+  it.each([
+    ['omitted', undefined, []],
+    ['blank', '', []],
+    ['the default', 'GRCh38', ['/info/assembly/homo_sapiens']],
+  ])(
+    'sends the region request it sent before when assembly is %s',
+    async (_label, assembly, reads) => {
+      http.route(
+        { match: ASSEMBLY_SPECIES, respond: () => Response.json(HUMAN_ASSEMBLY) },
+        {
+          match: SEQUENCE_REGION,
+          respond: () =>
+            Response.json({ ...BRAF_ON_37, id: 'chromosome:GRCh38:7:140453130:140453140:1' }),
+        },
+      );
+      const result = await runToolContract(ensemblGetSequence, {
+        id: '7:140453130-140453140',
+        species: 'homo_sapiens',
+        mask: 'soft',
+        ...(assembly !== undefined && { assembly }),
+      });
+      expect(noticeOf(result)).toBeUndefined();
+      expect(urls()).toEqual([...reads, `/sequence/region/homo_sapiens/${BRAF_REGION}?mask=soft`]);
+    },
+  );
+
+  it('leaves assembly unused for a stable ID, saying so, with no assembly read', async () => {
+    http.route({
+      match: SEQUENCE_ID,
+      respond: () => Response.json({ id: 'ENSG00000157764', molecule: 'dna', seq: 'ACGT' }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'ENSG00000157764',
+      assembly: 'GRCh37',
+    });
+    expect(result.structuredContent).toMatchObject({ id: 'ENSG00000157764', seq: 'ACGT' });
+    expect(noticeOf(result)).toBe(
+      'assembly GRCh37 was not used: it applies to region ids, and Ensembl serves the sequence of a stable ID on the default assembly of its species.',
+    );
+    expect(urls()).toEqual(['/sequence/id/ENSG00000157764?type=genomic']);
+  });
+
+  it('fails a name the species does not list as invalid_assembly, before any sequence request', async () => {
+    http.route({
+      match: ASSEMBLY_SPECIES,
+      respond: () =>
+        Response.json({
+          default_coord_system_version: 'bGalGal1.mat.broiler.GRCg7b',
+          coord_system_versions: ['bGalGal1.mat.broiler.GRCg7b'],
+          top_level_region: [{ name: '1' }],
+        }),
+    });
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'gallus_gallus:1:1-10',
+      assembly: 'GRCg6a',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: { reason: 'invalid_assembly', recovery: { hint: recoveryFor('invalid_assembly') } },
+      },
+    });
+    expect(textOf(result)).toContain(
+      'Assembly "GRCg6a" is not one Ensembl serves gallus_gallus coordinates on. Name one of bGalGal1.mat.broiler.GRCg7b (the default)',
+    );
+    expect(urls()).toEqual(['/info/assembly/gallus_gallus']);
+  });
+
+  it('reads the region length for N padding on the requested assembly', async () => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: () => Response.json(HUMAN_ASSEMBLY) },
+      {
+        match: SEQUENCE_REGION,
+        respond: () =>
+          Response.json({
+            id: 'chromosome:GRCh37:13:115169870:115169883:1',
+            molecule: 'dna',
+            seq: 'ACGTACGTANNNNN',
+          }),
+      },
+      {
+        match: 'https://rest.ensembl.org/info/assembly/homo_sapiens/13?coord_system_version=GRCh37',
+        respond: () => Response.json({ length: 115_169_878, assembly_name: 'GRCh37' }),
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, {
+      id: '13:115169870-115169878',
+      species: 'homo_sapiens',
+      assembly: 'GRCh37',
+      expand_3prime: 5,
+    });
+    expect(noticeOf(result)).toBe(
+      'Flank expansion extended past the bounds of 13 (13 length is 115,169,878 bp): 5 returned bases are N padding (5 trailing N), included in length.',
+    );
+    expect(urls()).toEqual([
+      '/info/assembly/homo_sapiens',
+      `/sequence/region/homo_sapiens/${encodeURIComponent('13:115169870-115169878')}?expand_3prime=5&coord_system_version=GRCh37`,
+      '/info/assembly/homo_sapiens/13?coord_system_version=GRCh37',
+    ]);
   });
 });

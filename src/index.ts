@@ -64,7 +64,8 @@ await createApp({
 Species names use Ensembl internal format: lowercase_underscore scientific names (homo_sapiens, mus_musculus).
 Discovery workflow: ensembl_list_species (nameContains finds a species by common or scientific name; results come 25 at a time) → ensembl_lookup_gene → ensembl_get_sequence / ensembl_get_xrefs / ensembl_get_homology.
 For a complete gene research workflow, use the ensembl_gene_dossier prompt.
-Override the default GRCh38 endpoint by setting ENSEMBL_BASE_URL (e.g. https://grch37.rest.ensembl.org for GRCh37).`,
+For coordinates on another assembly (GRCh37, hg19), set assembly on the region inputs of ensembl_query_region, ensembl_get_sequence, and ensembl_predict_variant.
+Override the default GRCh38 endpoint by setting ENSEMBL_BASE_URL (e.g. https://grch37.rest.ensembl.org for GRCh37-era gene models and annotation).`,
   setup(core) {
     // After the framework has loaded .env, so a value set there reaches the schemas and the service.
     loadServerConfig();

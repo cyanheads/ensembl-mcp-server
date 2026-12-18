@@ -97,6 +97,7 @@ describe('ensemblQueryRegion', () => {
       ['gene', 'transcript'],
       undefined,
       expect.anything(),
+      undefined,
     );
   });
 
@@ -115,6 +116,7 @@ describe('ensemblQueryRegion', () => {
       ['gene'],
       'protein_coding',
       expect.anything(),
+      undefined,
     );
   });
 
@@ -321,6 +323,7 @@ describe('ensemblQueryRegion', () => {
         ['gene'],
         'protein_coding',
         expect.anything(),
+        undefined,
       );
     });
   });
@@ -816,6 +819,7 @@ describe('ensemblQueryRegion paging and the max_results cap (issues #17, #64)', 
       ['variation', 'gene'],
       'SNV',
       expect.anything(),
+      undefined,
     );
   });
 
@@ -985,6 +989,7 @@ describe('ensemblQueryRegion biotype scope (issue #62)', () => {
       ['gene', 'variation', 'regulatory'],
       'protein_coding',
       expect.anything(),
+      undefined,
     );
   });
 
@@ -1264,6 +1269,7 @@ describe('ensemblQueryRegion biotype trimming (issue #75)', () => {
       ['gene', 'variation'],
       'lncRNA',
       expect.anything(),
+      undefined,
     );
     const notice = (emptyRes.structuredContent as PageSc).notice ?? '';
     expect(notice).toContain('The biotype filter "lncRNA" may exclude');
@@ -1285,6 +1291,7 @@ describe('ensemblQueryRegion biotype trimming (issue #75)', () => {
       ['gene', 'variation'],
       undefined,
       expect.anything(),
+      undefined,
     );
     const notice = (result.structuredContent as PageSc).notice ?? '';
     expect(notice).toContain('intergenic');

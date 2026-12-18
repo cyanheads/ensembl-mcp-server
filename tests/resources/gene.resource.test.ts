@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ensemblGeneResource } from '@/mcp-server/resources/definitions/gene.resource.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { GeneRecord } from '@/services/ensembl/types.js';
+import { RETIRED_GENE, RETIRED_TRANSCRIPT } from '../helpers/archive-entries.js';
 
 const mockLookupGeneOnly = vi.fn();
 
@@ -178,13 +179,20 @@ const LOOKUP_ID = new Map<string, Record<string, unknown>>([
 
 /**
  * Reads `id` through the real service over a `/lookup/id` fake that answers like Ensembl:
- * the record, a refusal to expand a Translation or Exon, or not found. Records every request URL.
+ * the record, a refusal to expand a Translation or Exon, or not found. The archive a miss
+ * reads answers `archive` (null: it knows none of the IDs). Records every request URL.
  */
 async function readUpstream(
   id: string,
   respond?: (request: Request) => Response | Promise<Response> | undefined,
+  archive: unknown[] | null = null,
 ): Promise<{ value: unknown; error: unknown; urls: string[] }> {
   const http = createFetchMock([
+    {
+      method: 'POST',
+      match: 'https://rest.ensembl.org/archive/id',
+      respond: () => Response.json(archive),
+    },
     {
       match: /^https:\/\/rest\.ensembl\.org\/lookup\/id\//,
       respond: (request) => {
@@ -446,13 +454,56 @@ describe('ensemblGeneResource object type (issue #63)', () => {
     expect(urls).toEqual([expandedUrl('ENSG00000244734')]);
   });
 
-  it('maps an ID unknown to Ensembl to not_found after one request', async () => {
+  it('maps an ID unknown to Ensembl to not_found after one lookup and one archive read', async () => {
     const { error, urls } = await readUpstream('ENSG99999999999');
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.NotFound,
+      message: 'Gene ENSG99999999999 not found in Ensembl.',
       data: { reason: 'not_found' },
     });
-    expect(urls).toEqual([expandedUrl('ENSG99999999999')]);
+    expect((error as { data: Record<string, unknown> }).data).not.toHaveProperty('retired');
+    expect(urls).toEqual([expandedUrl('ENSG99999999999'), 'https://rest.ensembl.org/archive/id']);
+  });
+
+  it('names the release and replacement of a retired gene ID (issue #98)', async () => {
+    const { error } = await readUpstream('ENSG00000238009', undefined, [RETIRED_GENE]);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message:
+        'ENSG00000238009 is retired: last seen in Ensembl release 112 as ENSG00000238009.7. Possible replacement: ENSG00000241860 (score 0.99).',
+      data: {
+        reason: 'not_found',
+        retired: {
+          lastRelease: 112,
+          latest: 'ENSG00000238009.7',
+          possibleReplacements: [{ id: 'ENSG00000241860', score: 0.99 }],
+        },
+        recovery: {
+          hint: "Retry with ENSG00000241860, the replacement Ensembl's ID mapping proposes, after confirming it is the intended feature.",
+        },
+      },
+    });
+  });
+
+  it("routes a retired transcript ID's replacement to the transcript resource, never as a gene to retry", async () => {
+    const { error } = await readUpstream('ENST00000610542', undefined, [
+      {
+        ...RETIRED_TRANSCRIPT,
+        possible_replacement: [{ score: 0.97, stable_id: 'ENST00000000002' }],
+      },
+    ]);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message:
+        'ENST00000610542 is retired: last seen in Ensembl release 110 as ENST00000610542.1. Possible replacement: ENST00000000002 (score 0.97).',
+      data: {
+        reason: 'not_found',
+        retired: { objectType: 'Transcript' },
+        recovery: {
+          hint: "Ensembl's archive records this ID as object_type Transcript, and its ID mapping proposes ENST00000000002 in its place; confirm it is the intended feature. Read the transcript with ensembl://transcript/ENST00000000002.",
+        },
+      },
+    });
   });
 
   it('declares wrong_object_type as a ValidationError', () => {

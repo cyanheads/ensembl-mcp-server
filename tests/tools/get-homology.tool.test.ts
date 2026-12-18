@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensemblGetHomology } from '@/mcp-server/tools/definitions/get-homology.tool.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { HomologyEntry } from '@/services/ensembl/types.js';
+import { readMarkdownText } from '../helpers/read-markdown.js';
 
 const mockGetHomologyBySymbol = vi.fn();
 const mockGetHomologyById = vi.fn();
@@ -73,6 +74,109 @@ const manyHomologs: readonly HomologyEntry[] = Object.freeze(
     percId: 90,
     percPos: 92,
     taxonomyLevel: 'Vertebrata',
+  })),
+);
+
+const EGFR_ID = 'ENSG00000146648';
+const ERBB2 = 'ENSG00000141736';
+const ERBB3 = 'ENSG00000065361';
+const ERBB4 = 'ENSG00000178568';
+const LTK = 'ENSG00000062524';
+
+/**
+ * EGFR paralogues as Ensembl 116 returns them: 53 `other_paralog` rows at Bilateria, each
+ * [target gene ID, target-side perc_id], in Ensembl's order, where ERBB3, ERBB4, and ERBB2
+ * sit at positions 32, 37, and 42.
+ */
+const EGFR_PARALOGUES: readonly HomologyEntry[] = Object.freeze(
+  (
+    [
+      [LTK, 18.4028],
+      ['ENSG00000183317', 15.7738],
+      ['ENSG00000164715', 9.38124],
+      ['ENSG00000092445', 19.8876],
+      ['ENSG00000047936', 8.32977],
+      ['ENSG00000140443', 17.4835],
+      ['ENSG00000140538', 20.0238],
+      ['ENSG00000145242', 18.0118],
+      ['ENSG00000135333', 17.5351],
+      ['ENSG00000066468', 22.8989],
+      ['ENSG00000160867', 22.9426],
+      ['ENSG00000142627', 17.5205],
+      ['ENSG00000171094', 13.3951],
+      ['ENSG00000106123', 14.8728],
+      ['ENSG00000066056', 15.0264],
+      ['ENSG00000163785', 17.2982],
+      ['ENSG00000148053', 19.6897],
+      ['ENSG00000134853', 14.9679],
+      ['ENSG00000167601', 20.6935],
+      ['ENSG00000185483', 18.2497],
+      ['ENSG00000169071', 18.1336],
+      ['ENSG00000182578', 15.3292],
+      ['ENSG00000120156', 14.5018],
+      ['ENSG00000113721', 15.642],
+      ['ENSG00000196411', 18.0344],
+      ['ENSG00000080224', 15.5752],
+      ['ENSG00000116106', 18.357],
+      ['ENSG00000171105', 17.3661],
+      ['ENSG00000164078', 15.1429],
+      ['ENSG00000044524', 18.9217],
+      ['ENSG00000182580', 17.4349],
+      [ERBB3, 37.4814],
+      ['ENSG00000153208', 18.8188],
+      ['ENSG00000146904', 17.418],
+      ['ENSG00000133216', 17.7485],
+      ['ENSG00000068078', 22.2084],
+      [ERBB4, 48.0122],
+      ['ENSG00000105976', 14.6043],
+      ['ENSG00000128052', 12.5369],
+      ['ENSG00000027644', 17.1164],
+      ['ENSG00000102755', 13.2287],
+      [ERBB2, 48.9243],
+      ['ENSG00000198400', 21.3568],
+      ['ENSG00000165731', 16.158],
+      ['ENSG00000077782', 23.236],
+      ['ENSG00000157404', 15.7787],
+      ['ENSG00000204580', 16.8675],
+      ['ENSG00000122025', 15.005],
+      ['ENSG00000037280', 11.8855],
+      ['ENSG00000030304', 16.8009],
+      ['ENSG00000070886', 17.1144],
+      ['ENSG00000162733', 18.1287],
+      ['ENSG00000154928', 18.4959],
+    ] as const
+  ).map(([targetId, percId]) => ({
+    targetId,
+    targetSpecies: 'homo_sapiens',
+    type: 'other_paralog',
+    percId,
+    taxonomyLevel: 'Bilateria',
+  })),
+);
+
+/** EGFR's first 12 orthologues under type=all, in Ensembl's order, which is not by percId. */
+const EGFR_ORTHOLOGUES: readonly HomologyEntry[] = Object.freeze(
+  (
+    [
+      ['ENSPPAG00000044119', 'pan_paniscus', 'ortholog_one2one', 97.2523, 'Homininae'],
+      ['ENSPPYG00000017549', 'pongo_abelii', 'ortholog_one2one', 99.2562, 'Hominidae'],
+      ['ENSPTRG00000019196', 'pan_troglodytes', 'ortholog_one2one', 99.6694, 'Homininae'],
+      ['ENSNLEG00000008441', 'nomascus_leucogenys', 'ortholog_one2one', 97.1808, 'Hominoidea'],
+      ['ENSOANG00000010685', 'ornithorhynchus_anatinus', 'ortholog_one2one', 83.9256, 'Mammalia'],
+      ['ENSGGOG00000007623', 'gorilla_gorilla', 'ortholog_one2one', 98.0913, 'Homininae'],
+      ['ENSSHAG00000008346', 'sarcophilus_harrisii', 'ortholog_one2one', 83.1137, 'Theria'],
+      ['ENSMEUG00000002628', 'notamacropus_eugenii', 'ortholog_one2one', 68.4355, 'Theria'],
+      ['ENSCHOG00000002830', 'choloepus_hoffmanni', 'ortholog_one2one', 76.1662, 'Eutheria'],
+      ['ENSDNOG00000015935', 'dasypus_novemcinctus', 'ortholog_one2one', 82.7948, 'Eutheria'],
+      ['ENSEEUG00000012984', 'erinaceus_europaeus', 'ortholog_one2one', 76.6502, 'Boreoeutheria'],
+      ['ENSETEG00000004611', 'echinops_telfairi', 'ortholog_one2many', 51.6596, 'Eutheria'],
+    ] as const
+  ).map(([targetId, targetSpecies, type, percId, taxonomyLevel]) => ({
+    targetId,
+    targetSpecies,
+    type,
+    percId,
+    taxonomyLevel,
   })),
 );
 
@@ -470,6 +574,196 @@ describe('ensemblGetHomology', () => {
     });
   });
 
+  describe('paralogue order (#99)', () => {
+    type Page = { homologs: HomologyEntry[]; totalCount: number; nextOffset?: number };
+    const ids = (rows: readonly HomologyEntry[]) => rows.map((h) => h.targetId);
+    const percIds = (rows: readonly HomologyEntry[]) => rows.map((h) => h.percId);
+    const descending = (values: readonly (number | undefined)[]) =>
+      values.every((v, i) => i === 0 || (values[i - 1] ?? -1) >= (v ?? -1));
+
+    /** Serves `homologs` for EGFR by ID, a fresh array per call as the service returns one. */
+    const serve = (homologs: readonly HomologyEntry[]) =>
+      mockGetHomologyById.mockImplementation(async () => ({
+        homologs: [...homologs],
+        resolvedQueryId: EGFR_ID,
+      }));
+    afterEach(() => mockGetHomologyById.mockReset());
+
+    const call = async (args: Record<string, unknown>) => {
+      const result = await runToolContract(ensemblGetHomology, { id: EGFR_ID, ...args });
+      return { data: result.structuredContent as Page, text: contentText(result) };
+    };
+
+    /** Every page from offset 0, following nextOffset. */
+    const walk = async (args: Record<string, unknown>) => {
+      const pages: HomologyEntry[][] = [];
+      const offsets: number[] = [];
+      const totals: number[] = [];
+      let offset: number | undefined = 0;
+      while (offset !== undefined && pages.length < 10) {
+        offsets.push(offset);
+        const { data } = await call({ ...args, offset });
+        pages.push(data.homologs);
+        totals.push(data.totalCount);
+        offset = data.nextOffset;
+      }
+      return { pages, offsets, totals };
+    };
+
+    it("keeps Ensembl's orthologue order, which is not a percId ranking", async () => {
+      expect(descending(percIds(EGFR_ORTHOLOGUES))).toBe(false);
+      serve(EGFR_ORTHOLOGUES);
+      const { pages, offsets, totals } = await walk({ type: 'orthologues', max_results: 5 });
+      expect(offsets).toEqual([0, 5, 10]);
+      expect(totals).toEqual([12, 12, 12]);
+      expect(ids(pages.flat())).toEqual(ids(EGFR_ORTHOLOGUES));
+    });
+
+    it('ranks EGFR paralogues by percId over disjoint pages, ERBB2, ERBB4, and ERBB3 first', async () => {
+      expect(descending(percIds(EGFR_PARALOGUES))).toBe(false);
+      serve(EGFR_PARALOGUES);
+      const { pages, offsets, totals } = await walk({ type: 'paralogues' });
+      expect(offsets).toEqual([0, 25, 50]);
+      expect(totals).toEqual([53, 53, 53]);
+      expect(pages.map((p) => p.length)).toEqual([25, 25, 3]);
+      expect(ids(pages[0]!.slice(0, 3))).toEqual([ERBB2, ERBB4, ERBB3]);
+      expect(percIds(pages[0]!.slice(0, 3))).toEqual([48.9243, 48.0122, 37.4814]);
+      const seen = pages.flat();
+      expect(new Set(ids(seen)).size).toBe(53);
+      expect(ids(seen).toSorted()).toEqual(ids(EGFR_PARALOGUES).toSorted());
+      expect(descending(percIds(seen))).toBe(true);
+      // The two lowest, last: ROS1 (8.32977) after LMTK2 (9.38124).
+      expect(ids(seen.slice(-2))).toEqual(['ENSG00000164715', 'ENSG00000047936']);
+    });
+
+    it('lists the ranked paralogues in content[] in the order structuredContent carries them', async () => {
+      serve(EGFR_PARALOGUES);
+      const { data, text } = await call({ type: 'paralogues', max_results: 5 });
+      const headings = text
+        .split('\n')
+        .filter((line) => line.startsWith('### '))
+        .map((line) => line.slice(4));
+      expect(headings).toEqual(ids(data.homologs));
+      expect(headings.slice(0, 3)).toEqual([ERBB2, ERBB4, ERBB3]);
+      expect(text.indexOf('**Percent identity:** 48.9243%')).toBeLessThan(
+        text.indexOf('**Percent identity:** 48.0122%'),
+      );
+      expect(text).toContain('**Found:** 5 of 53');
+    });
+
+    it('ranks type=all paralogues within the leading block they hold; orthologues follow in Ensembl order', async () => {
+      serve([...EGFR_PARALOGUES, ...EGFR_ORTHOLOGUES]);
+      const { data } = await call({ type: 'all', max_results: 0 });
+      expect(data.totalCount).toBe(65);
+      const block = data.homologs.slice(0, 53);
+      expect(ids(block.slice(0, 3))).toEqual([ERBB2, ERBB4, ERBB3]);
+      expect(block.every((h) => h.type === 'other_paralog')).toBe(true);
+      expect(descending(percIds(block))).toBe(true);
+      expect(ids(data.homologs.slice(53))).toEqual(ids(EGFR_ORTHOLOGUES));
+
+      serve(EGFR_PARALOGUES);
+      const { data: paralogues } = await call({ type: 'paralogues', max_results: 0 });
+      expect(ids(block)).toEqual(ids(paralogues.homologs));
+
+      serve([...EGFR_PARALOGUES, ...EGFR_ORTHOLOGUES]);
+      const { pages, offsets, totals } = await walk({ type: 'all' });
+      expect(offsets).toEqual([0, 25, 50]);
+      expect(totals).toEqual([65, 65, 65]);
+      expect(ids(pages.flat())).toEqual(ids(data.homologs));
+    });
+
+    it('ranks paralogue rows only within the positions they hold, whatever their paralogue type', async () => {
+      const row = (targetId: string, type: string | undefined, percId: number): HomologyEntry => ({
+        targetId,
+        ...(type && { type }),
+        percId,
+      });
+      serve([
+        row('ORTHO_A', 'ortholog_one2one', 50),
+        row('PARA_B', 'within_species_paralog', 10),
+        row('ORTHO_C', 'ortholog_many2many', 99),
+        row('PARA_D', 'other_paralog', 30),
+        row('PARA_E', 'gene_split', 20),
+        row('UNTYPED_F', undefined, 70),
+        row('ORTHO_G', 'ortholog_one2many', 60),
+      ]);
+      const { data } = await call({ type: 'all' });
+      expect(ids(data.homologs)).toEqual([
+        'ORTHO_A',
+        'PARA_D',
+        'ORTHO_C',
+        'PARA_E',
+        'PARA_B',
+        'UNTYPED_F',
+        'ORTHO_G',
+      ]);
+    });
+
+    it('keeps homoeologue rows and rows of an unlisted type at their positions', async () => {
+      // Wheat under type=all: homoeologues (sub-genome copies, diverged by speciation) sit
+      // among the orthologues with the highest percId of any row.
+      const row = (targetId: string, type: string, percId: number): HomologyEntry => ({
+        targetId,
+        type,
+        percId,
+      });
+      serve([
+        row('ORTHO_A', 'ortholog_one2one', 80),
+        row('PARA_B', 'other_paralog', 12.9108),
+        row('HOMOEO_C', 'homoeolog_one2one', 99.4524),
+        row('PARA_D', 'within_species_paralog', 40),
+        row('HOMOEO_E', 'homoeolog_one2many', 99.3428),
+        row('OTHER_F', 'alt_allele', 100),
+        row('HOMOEO_G', 'homoeolog_many2many', 95),
+        row('PARA_H', 'gene_split', 55),
+      ]);
+      const { data, text } = await call({ type: 'all' });
+      expect(ids(data.homologs)).toEqual([
+        'ORTHO_A',
+        'PARA_H',
+        'HOMOEO_C',
+        'PARA_D',
+        'HOMOEO_E',
+        'OTHER_F',
+        'HOMOEO_G',
+        'PARA_B',
+      ]);
+      const headings = text
+        .split('\n')
+        .filter((line) => line.startsWith('### '))
+        .map((line) => line.slice(4));
+      expect(headings).toEqual(ids(data.homologs));
+    });
+
+    it("keeps Ensembl's order among tied percIds and puts paralogues without one last", async () => {
+      const para = (targetId: string, percId?: number): HomologyEntry => ({
+        targetId,
+        type: 'other_paralog',
+        ...(percId !== undefined && { percId }),
+      });
+      serve([
+        para('P1', 20),
+        para('P2'),
+        para('P3', 30),
+        para('P4', 20),
+        para('P5'),
+        para('P6', 30),
+        para('P7', 0),
+      ]);
+      const { data, text } = await call({ type: 'paralogues' });
+      expect(ids(data.homologs)).toEqual(['P3', 'P6', 'P1', 'P4', 'P7', 'P2', 'P5']);
+      expect(text).toContain('**Percent identity:** 0%');
+    });
+
+    it('answers an offset past the ranked paralogues with totalCount unchanged', async () => {
+      serve(EGFR_PARALOGUES);
+      const { data } = await call({ type: 'paralogues', offset: 53 });
+      expect(data.homologs).toEqual([]);
+      expect(data.totalCount).toBe(53);
+      expect(data).not.toHaveProperty('nextOffset');
+    });
+  });
+
   it('renders percId and percPos in content[] exactly as structuredContent carries them (#65)', async () => {
     // Four-decimal values as Ensembl serves them (SOX9 → danio_rerio), plus integers.
     const rows: HomologyEntry[] = [
@@ -623,6 +917,14 @@ describe('ensemblGetHomology through EnsemblService (issues #34, #37)', () => {
   const rejectWith = (error: string) =>
     http.route({ match: HOMOLOGY, respond: () => Response.json({ error }, { status: 400 }) });
 
+  /** Ensembl's `POST /archive/id`: `entries`, or null when it knows none of the IDs. */
+  const routeArchive = (entries: unknown[] | null) =>
+    http.route({
+      method: 'POST',
+      match: 'https://rest.ensembl.org/archive/id',
+      respond: () => Response.json(entries),
+    });
+
   it.each([
     [
       'species on the symbol path',
@@ -682,6 +984,7 @@ describe('ensemblGetHomology through EnsemblService (issues #34, #37)', () => {
   it('maps an empty data array for an unknown ID to not_found (#40)', async () => {
     // Ensembl answers an ID it does not hold in the source species with HTTP 200 {"data":[]}.
     http.route({ match: HOMOLOGY, respond: () => Response.json({ data: [] }) });
+    routeArchive(null);
     const result = await runToolContract(ensemblGetHomology, { id: 'ENSG99999999999' });
 
     expect(result.isError).toBe(true);
@@ -694,7 +997,91 @@ describe('ensemblGetHomology through EnsemblService (issues #34, #37)', () => {
     const text = contentText(result);
     expect(text).toContain('Gene ID "ENSG99999999999" not found in homo_sapiens');
     expect(text).toContain('(reason not_found)');
-    expect(http.calls).toHaveLength(1);
+    // The homology request, then the archive read every stable-ID miss makes (issue #98).
+    expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
+      '/homology/id/homo_sapiens/ENSG99999999999',
+      '/archive/id',
+    ]);
+  });
+
+  describe('retired stable IDs (issue #98)', () => {
+    const archiveEntry = (id: string, isCurrent: string) => ({
+      id,
+      is_current: isCurrent,
+      latest: `${id}.7`,
+      release: isCurrent ? '116' : '112',
+      version: 7,
+      type: 'Gene',
+      assembly: 'GRCh38',
+      peptide: null,
+      possible_replacement: isCurrent ? [] : [{ score: 0.99, stable_id: 'ENSG00000241860' }],
+    });
+
+    it('names the release and replacement of a retired ID on both surfaces', async () => {
+      http.route({ match: HOMOLOGY, respond: () => Response.json({ data: [] }) });
+      routeArchive([archiveEntry('ENSG00000238009', '')]);
+      const result = await runToolContract(ensemblGetHomology, { id: 'ENSG00000238009' });
+      const message =
+        'ENSG00000238009 is retired: last seen in Ensembl release 112 as ENSG00000238009.7. Possible replacement: ENSG00000241860 (score 0.99).';
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32001,
+          message,
+          data: {
+            reason: 'not_found',
+            retired: {
+              lastRelease: 112,
+              latest: 'ENSG00000238009.7',
+              possibleReplacements: [{ id: 'ENSG00000241860', score: 0.99 }],
+            },
+            recovery: {
+              hint: "Retry with ENSG00000241860, the replacement Ensembl's ID mapping proposes, after confirming it is the intended feature.",
+            },
+          },
+        },
+      });
+      expect(readMarkdownText(contentText(result))).toContain(message);
+    });
+
+    it("routes a retired transcript's replacement to the gene ID this tool takes", async () => {
+      http.route({ match: HOMOLOGY, respond: () => Response.json({ data: [] }) });
+      routeArchive([
+        {
+          ...archiveEntry('ENST00000000001', ''),
+          type: 'Transcript',
+          possible_replacement: [{ score: 0.97, stable_id: 'ENST00000000002' }],
+        },
+      ]);
+      const result = await runToolContract(ensemblGetHomology, { id: 'ENST00000000001' });
+      const hint =
+        "Ensembl's archive records this ID as object_type Transcript, and its ID mapping proposes ENST00000000002 in its place; confirm it is the intended feature. This tool takes a gene ID: look ENST00000000002 up with ensembl_lookup_gene and pass its parentGeneId as id.";
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message:
+            'ENST00000000001 is retired: last seen in Ensembl release 112 as ENST00000000001.7. Possible replacement: ENST00000000002 (score 0.97).',
+          data: {
+            reason: 'not_found',
+            retired: { objectType: 'Transcript' },
+            recovery: { hint },
+          },
+        },
+      });
+      expect(readMarkdownText(contentText(result))).toContain(hint);
+    });
+
+    it("keeps today's message for a current ID of another species", async () => {
+      http.route({ match: HOMOLOGY, respond: () => Response.json({ data: [] }) });
+      routeArchive([archiveEntry('ENSMUSG00000059552', '1')]);
+      const result = await runToolContract(ensemblGetHomology, { id: 'ENSMUSG00000059552' });
+      const { error } = result.structuredContent as {
+        error: { message: string; data: Record<string, unknown> };
+      };
+      expect(error).toMatchObject({
+        message: 'Gene ID "ENSMUSG00000059552" not found in homo_sapiens.',
+        data: { reason: 'not_found', recovery: { hint: recovery('not_found') } },
+      });
+      expect(error.data).not.toHaveProperty('retired');
+    });
   });
 
   /** Mirrors Ensembl: a versioned stable ID answers {"data":[]}, the bare one its own entry. */
@@ -1096,6 +1483,88 @@ describe('ensemblGetHomology through EnsemblService (issues #34, #37)', () => {
       "identical positions divided by the target protein's length",
     );
     expect(ensemblGetHomology.description).toContain("over the target protein's length");
+  });
+
+  it('ranks paralogues by the target-side percId each row shows, not the source side (#99)', async () => {
+    /** One /homology/id row as Ensembl sends it with sequence=none. */
+    const raw = (id: string, targetPercId: number, sourcePercId: number) => ({
+      type: 'other_paralog',
+      taxonomy_level: 'Bilateria',
+      method_link_type: 'ENSEMBL_PARALOGUES',
+      source: { id: EGFR_ID, species: 'homo_sapiens', perc_id: sourcePercId, perc_pos: 30 },
+      target: { id, species: 'homo_sapiens', perc_id: targetPercId, perc_pos: 30 },
+    });
+    http.route({
+      match: HOMOLOGY,
+      respond: () =>
+        Response.json({
+          data: [
+            {
+              id: EGFR_ID,
+              homologies: [
+                raw(LTK, 18.4028, 13.1405),
+                raw(ERBB3, 37.4814, 41.5702),
+                raw(ERBB4, 48.0122, 51.9008),
+                raw(ERBB2, 48.9243, 50.7438),
+              ],
+            },
+          ],
+        }),
+    });
+    const result = await runToolContract(ensemblGetHomology, { id: EGFR_ID, type: 'paralogues' });
+
+    const { homologs } = result.structuredContent as { homologs: HomologyEntry[] };
+    // By the source side, ERBB4 (51.9008) would lead.
+    expect(homologs.map((h) => [h.targetId, h.percId])).toEqual([
+      [ERBB2, 48.9243],
+      [ERBB4, 48.0122],
+      [ERBB3, 37.4814],
+      [LTK, 18.4028],
+    ]);
+    const text = contentText(result);
+    expect(text.indexOf(`### ${ERBB2}`)).toBeLessThan(text.indexOf(`### ${ERBB4}`));
+    expect(homologyUrls()).toEqual([
+      `https://rest.ensembl.org/homology/id/homo_sapiens/${EGFR_ID}?type=paralogues&sequence=none`,
+    ]);
+  });
+
+  it('describes the paralogue ranking and the homology types Ensembl assigns (#99)', () => {
+    const { description } = ensemblGetHomology;
+    const inputShape = ensemblGetHomology.input.shape;
+    const outputShape = ensemblGetHomology.output.shape;
+    const typeDescription = outputShape.homologs.element.shape.type.description!;
+    for (const type of [
+      'ortholog_one2one',
+      'ortholog_one2many',
+      'ortholog_many2many',
+      'within_species_paralog',
+      'other_paralog',
+      'gene_split',
+      'homoeolog_one2one',
+      'homoeolog_one2many',
+      'homoeolog_many2many',
+    ]) {
+      expect(typeDescription).toContain(type);
+      expect(description).toContain(type);
+    }
+    expect(inputShape.type.description).toContain('homoeologs');
+    for (const text of [description, typeDescription]) {
+      expect(text).not.toContain('paralog_many2many');
+      expect(text).not.toContain('or similar');
+    }
+    for (const text of [
+      description,
+      inputShape.offset.description!,
+      outputShape.homologs.description!,
+    ]) {
+      expect(text).toContain('Paralogues are ranked by percId, highest first');
+      expect(text).toContain("orthologues keep Ensembl's order");
+      expect(text).not.toContain('closest relatives');
+    }
+    expect(description).toContain('not a relatedness ranking');
+    expect(description).toContain(
+      'With type=all, paralogue rows are ranked among themselves and every other row, orthologue or homoeologue, keeps its position.',
+    );
   });
 
   it('classifies a long echoed rejection in linear time', async () => {

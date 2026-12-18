@@ -140,8 +140,7 @@ describe('ensemblGetSequence', () => {
     expect(mockGetSequenceByRegion).toHaveBeenCalledWith(
       'homo_sapiens',
       'GL000220.1:1-1000',
-      0,
-      0,
+      { expand5prime: 0, expand3prime: 0 },
       ctx,
     );
     expect(result).toBeDefined();
@@ -157,7 +156,12 @@ describe('ensemblGetSequence', () => {
       expand_3prime: 10,
     });
     await ensemblGetSequence.handler(input, ctx);
-    expect(mockGetSequenceById).toHaveBeenCalledWith('ENSG00000139618', 'genomic', 10, 10, ctx);
+    expect(mockGetSequenceById).toHaveBeenCalledWith(
+      'ENSG00000139618',
+      'genomic',
+      { expand5prime: 10, expand3prime: 10 },
+      ctx,
+    );
     expect(mockGetSequenceByRegion).not.toHaveBeenCalled();
   });
 
@@ -174,8 +178,7 @@ describe('ensemblGetSequence', () => {
     expect(mockGetSequenceByRegion).toHaveBeenCalledWith(
       'homo_sapiens',
       '13:32315086-32315100',
-      0,
-      0,
+      { expand5prime: 0, expand3prime: 0 },
       ctx,
     );
     expect(mockGetSequenceById).not.toHaveBeenCalled();
@@ -191,8 +194,7 @@ describe('ensemblGetSequence', () => {
     expect(mockGetSequenceByRegion).toHaveBeenCalledWith(
       'homo_sapiens',
       '13:32315086-32315100',
-      0,
-      0,
+      { expand5prime: 0, expand3prime: 0 },
       ctx,
     );
   });
@@ -211,8 +213,7 @@ describe('ensemblGetSequence', () => {
     expect(mockGetSequenceByRegion).toHaveBeenCalledWith(
       'homo_sapiens',
       '13:32315086-32315100',
-      25,
-      30,
+      { expand5prime: 25, expand3prime: 30 },
       ctx,
     );
   });
@@ -476,8 +477,7 @@ describe('ensemblGetSequence sequence windows (issue #19)', () => {
     expect(mockGetSequenceByRegion).toHaveBeenCalledWith(
       'homo_sapiens',
       '13:32315086-32315100',
-      10,
-      10,
+      { expand5prime: 10, expand3prime: 10 },
       expect.anything(),
     );
     expect(result.structuredContent).toMatchObject({
@@ -581,8 +581,7 @@ describe('ensemblGetSequence non-genomic type in region mode (issue #25)', () =>
     expect(mockGetSequenceById).toHaveBeenCalledWith(
       'ENST00000380152',
       'cdna',
-      0,
-      0,
+      { expand5prime: 0, expand3prime: 0 },
       expect.anything(),
     );
     expect(mockGetSequenceByRegion).not.toHaveBeenCalled();
@@ -719,8 +718,7 @@ describe('ensemblGetSequence blank id (issue #22)', () => {
     expect(mockGetSequenceById).toHaveBeenCalledWith(
       'ENSG00000139618',
       'genomic',
-      0,
-      0,
+      { expand5prime: 0, expand3prime: 0 },
       expect.anything(),
     );
   });
@@ -735,8 +733,7 @@ describe('ensemblGetSequence blank id (issue #22)', () => {
     expect(mockGetSequenceByRegion).toHaveBeenCalledWith(
       'homo_sapiens',
       '13:32315086-32315100',
-      0,
-      0,
+      { expand5prime: 0, expand3prime: 0 },
       expect.anything(),
     );
   });

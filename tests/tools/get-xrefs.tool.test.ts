@@ -19,8 +19,13 @@ import { loadServerConfig } from '@/config/server-config.js';
 import { ensemblGetXrefs } from '@/mcp-server/tools/definitions/get-xrefs.tool.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { XrefEntry } from '@/services/ensembl/types.js';
+import { RETIRED_TRANSCRIPT } from '../helpers/archive-entries.js';
+import { EXTERNAL_DBS, EXTERNAL_DBS_URL } from '../helpers/external-dbs.js';
+import { readMarkdownText } from '../helpers/read-markdown.js';
 
 const mockGetXrefsById = vi.fn();
+/** Unscripted, it answers undefined: the external database list could not be read. */
+const mockMatchExternalDb = vi.fn();
 const { mockCounterAdd } = vi.hoisted(() => ({ mockCounterAdd: vi.fn() }));
 
 /** When `real` is set, the tool runs against the real EnsemblService over a fetch fake. */
@@ -31,7 +36,9 @@ vi.mock('@/services/ensembl/ensembl-service.js', async (importOriginal) => {
   return {
     ...actual,
     getEnsemblService: () =>
-      upstream.real ? actual.getEnsemblService() : { getXrefsById: mockGetXrefsById },
+      upstream.real
+        ? actual.getEnsemblService()
+        : { getXrefsById: mockGetXrefsById, matchExternalDb: mockMatchExternalDb },
   };
 });
 
@@ -167,7 +174,10 @@ describe('ensemblGetXrefs', () => {
             all_levels,
           } as never);
           expect(result.isError).toBeUndefined();
-          const url = new URL(http.calls.at(-1)!.request.url);
+          // The last xrefs request: an empty filtered answer also reads the database list (#95).
+          const url = new URL(
+            http.calls.filter((c) => c.request.url.includes('/xrefs/id/')).at(-1)!.request.url,
+          );
           expect(url.searchParams.get('all_levels')).toBe(all_levels ? '1' : null);
           expect(url.searchParams.get('external_db')).toBe(dbname ?? null);
           expect(result.structuredContent).toMatchObject({ totalCount: 0, xrefs: [] });
@@ -593,6 +603,272 @@ const syntheticXrefs = (n: number): XrefEntry[] =>
     displayId: i < 3 ? `SYM${i + 1}` : `GO:${String(i + 1).padStart(7, '0')}`,
     description: `Reference ${i + 1}`,
   }));
+
+describe('ensemblGetXrefs retired stable IDs (issue #98)', () => {
+  async function missWithArchive(id: string, archive: unknown[] | null) {
+    const http = createFetchMock([
+      {
+        match: /^https:\/\/rest\.ensembl\.org\/xrefs\/id\//,
+        respond: () => Response.json({ error: `ID '${id}' not found` }, { status: 400 }),
+      },
+      {
+        method: 'POST',
+        match: 'https://rest.ensembl.org/archive/id',
+        respond: () => Response.json(archive),
+      },
+    ]);
+    http.install();
+    upstream.real = true;
+    initEnsemblService({} as AppConfig, createInMemoryStorage());
+    try {
+      const result = await runToolContract(ensemblGetXrefs, { id, all_levels: true });
+      return { result, urls: http.calls.map((c) => c.request.url) };
+    } finally {
+      upstream.real = false;
+      http.restore();
+    }
+  }
+
+  it('names the release and the absence of a replacement for a retired transcript', async () => {
+    const { result, urls } = await missWithArchive('ENST00000610542', [RETIRED_TRANSCRIPT]);
+    const message =
+      'ENST00000610542 is retired: last seen in Ensembl release 110 as ENST00000610542.1. Ensembl records no replacement.';
+    const hint =
+      'Ensembl records no replacement for this ID. Look the gene up by symbol with ensembl_lookup_gene to find its current stable ID, if it still has one.';
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        message,
+        data: {
+          reason: 'not_found',
+          retired: { lastRelease: 110, latest: 'ENST00000610542.1', possibleReplacements: [] },
+          recovery: { hint },
+        },
+      },
+    });
+    const text = contentText(result);
+    expect(text).toContain(message);
+    expect(text).toContain(hint);
+    expect(urls).toEqual([
+      'https://rest.ensembl.org/xrefs/id/ENST00000610542?all_levels=1',
+      'https://rest.ensembl.org/archive/id',
+    ]);
+  });
+
+  it("keeps today's message and recovery for an ID the archive does not know", async () => {
+    const { result } = await missWithArchive('ENSG99999999999', null);
+    const { error } = result.structuredContent as {
+      error: { message: string; data: Record<string, unknown> };
+    };
+    expect(error).toMatchObject({
+      message: 'ID "ENSG99999999999" not found in Ensembl.',
+      data: {
+        reason: 'not_found',
+        recovery: {
+          hint: ensemblGetXrefs.errors!.find((e) => e.reason === 'not_found')!.recovery,
+        },
+      },
+    });
+    expect(error.data).not.toHaveProperty('retired');
+  });
+});
+
+describe('ensemblGetXrefs dbname outside Ensembl internal names (issue #95)', () => {
+  const ID = 'ENST00000269305';
+  const XREFS_ID = /^https:\/\/rest\.ensembl\.org\/xrefs\/id\//;
+  /** TP53's reviewed UniProt rows, as /xrefs/id answers Uniprot/SWISSPROT with all_levels. */
+  const SWISSPROT_ROWS = [
+    {
+      dbname: 'Uniprot/SWISSPROT',
+      db_display_name: 'UniProtKB/Swiss-Prot',
+      primary_id: 'P04637',
+      display_id: 'P04637.312',
+      description: 'Cellular tumor antigen p53 ',
+      info_type: 'DIRECT',
+      info_text: 'Generated via direct',
+    },
+    {
+      dbname: 'Uniprot/SWISSPROT',
+      db_display_name: 'UniProtKB/Swiss-Prot',
+      primary_id: 'P04637-2',
+      display_id: 'P04637-2.1',
+      info_type: 'DIRECT',
+    },
+  ];
+  /** Text after the lead every empty dbname notice shares, per all_levels=false remedy. */
+  const REMEDY =
+    'Try all_levels=true to include child-object references, or a more specific feature ID. Remove the dbname filter to see other databases within this scope.';
+  const lead = (dbname: string) =>
+    `No cross-references found for ${ID} with dbname filter "${dbname}"`;
+
+  let http: FetchMockHarness;
+  let listAnswer: () => Response;
+
+  beforeEach(() => {
+    listAnswer = () => Response.json(EXTERNAL_DBS);
+    // Like Ensembl: an internal name matches ignoring case; any other string matches nothing.
+    http = createFetchMock([
+      {
+        match: XREFS_ID,
+        respond: (request) => {
+          const db = new URL(request.url).searchParams.get('external_db');
+          return Response.json(db?.toLowerCase() === 'uniprot/swissprot' ? SWISSPROT_ROWS : []);
+        },
+      },
+      { match: EXTERNAL_DBS_URL, respond: () => listAnswer() },
+    ]);
+    http.install();
+    upstream.real = true;
+    initEnsemblService({} as AppConfig, createInMemoryStorage());
+  });
+
+  afterEach(() => {
+    upstream.real = false;
+    http.restore();
+  });
+
+  /** Each request as `path` or `path external_db=<value>`. */
+  const requests = () =>
+    http.calls.map((c) => {
+      const url = new URL(c.request.url);
+      const db = url.searchParams.get('external_db');
+      return db === null ? url.pathname : `${url.pathname} external_db=${db}`;
+    });
+  const listReads = () => http.calls.filter((c) => c.request.url === EXTERNAL_DBS_URL).length;
+  const xrefsCall = (dbname: string, extra: Record<string, unknown> = {}) =>
+    runToolContract(ensemblGetXrefs, { id: ID, dbname, ...extra });
+  const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    (result.structuredContent as XrefPageSc).notice;
+
+  it.each(['Uniprot/SWISSPROT', 'uniprot/swissprot'])(
+    'characterizes internal name %s: one request, no list read',
+    async (dbname) => {
+      const result = await xrefsCall(dbname, { all_levels: true });
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 2,
+        xrefs: [{ primaryId: 'P04637' }, { primaryId: 'P04637-2' }],
+      });
+      expect(noticeOf(result)).toBeUndefined();
+      expect(http.calls).toHaveLength(1);
+    },
+  );
+
+  it.each(['UniProtKB/Swiss-Prot', 'Uniprot SWISSPROT'])(
+    'returns P04637 for %s through the one internal name it matches, naming the mapping',
+    async (dbname) => {
+      const result = await xrefsCall(dbname, { all_levels: true });
+      const notice = `dbname "${dbname}" is not an Ensembl external database name; it matched Uniprot/SWISSPROT, whose cross-references are returned.`;
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 2,
+        xrefs: [{ primaryId: 'P04637', dbname: 'Uniprot/SWISSPROT' }, { primaryId: 'P04637-2' }],
+        notice,
+      });
+      expect(readMarkdownText(contentText(result))).toContain(notice);
+      expect(requests()).toEqual([
+        `/xrefs/id/${ID} external_db=${dbname}`,
+        '/info/external_dbs/homo_sapiens',
+        `/xrefs/id/${ID} external_db=Uniprot/SWISSPROT`,
+      ]);
+    },
+  );
+
+  it('composes the mapping ahead of the paging guidance into one notice', async () => {
+    const result = await xrefsCall('UniProtKB/Swiss-Prot', { all_levels: true, max_results: 1 });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 2,
+      nextOffset: 1,
+      xrefs: [{ primaryId: 'P04637' }],
+      notice:
+        'dbname "UniProtKB/Swiss-Prot" is not an Ensembl external database name; it matched Uniprot/SWISSPROT, whose cross-references are returned. Showing 1 of 2 cross-references from offset 0. Call again with offset 1 (nextOffset) for the next page, or raise max_results (at most 5000).',
+    });
+  });
+
+  it('says an internal name, any case, has no reference in scope, without remapping it', async () => {
+    const result = await xrefsCall('hgnc');
+    expect(result.structuredContent).toMatchObject({ totalCount: 0, xrefs: [] });
+    expect(noticeOf(result)).toBe(
+      `${lead('hgnc')}: HGNC is an Ensembl external database, but ${ID} has no reference in it within this scope. ${REMEDY}`,
+    );
+    expect(requests()).toEqual([
+      `/xrefs/id/${ID} external_db=hgnc`,
+      '/info/external_dbs/homo_sapiens',
+    ]);
+  });
+
+  it('says a mapped name has no reference in scope when its query is empty too', async () => {
+    const result = await xrefsCall('Uniprot gn');
+    expect(result.structuredContent).toMatchObject({ totalCount: 0, xrefs: [] });
+    expect(noticeOf(result)).toBe(
+      `${lead('Uniprot gn')}, which matched the Ensembl external database Uniprot_gn: ${ID} has no reference in it within this scope. ${REMEDY}`,
+    );
+    expect(requests()).toEqual([
+      `/xrefs/id/${ID} external_db=Uniprot gn`,
+      '/info/external_dbs/homo_sapiens',
+      `/xrefs/id/${ID} external_db=Uniprot_gn`,
+    ]);
+  });
+
+  it('lists every internal name a shared display name matches, as an empty success', async () => {
+    const result = await xrefsCall('European Nucleotide Archive');
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({ totalCount: 0, xrefs: [] });
+    const notice = `${lead('European Nucleotide Archive')}: it is not an Ensembl external database name, and it matches 4 of them by name or display name: EMBL, EMBLBANK_GENE, ENA_GENE, ENA_TRANSCRIPT. Retry with one of them as dbname.`;
+    expect(noticeOf(result)).toBe(notice);
+    expect(readMarkdownText(contentText(result))).toContain(notice);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it.each([
+    [
+      'NotADb',
+      'it is not an Ensembl external database name, and no name contains it. Omit dbname to return every database within this scope.',
+    ],
+    [
+      '///',
+      'it is not an Ensembl external database name, and no name contains it. Omit dbname to return every database within this scope.',
+    ],
+    [
+      'Swiss',
+      'it is not an Ensembl external database name. Names containing it: SP_SL, UniProtKB_all, Uniprot/SWISSPROT. Retry with one of them as dbname, or omit dbname to return every database within this scope.',
+    ],
+    [
+      'Uniprot',
+      'it is not an Ensembl external database name. 12 names contain it; the first 10: GOA, SP_SL, UniProtKB-KW, UniProtKB_all, Uniprot/GCRP, Uniprot/GCRP_gene, Uniprot/SPTREMBL, Uniprot/SWISSPROT, Uniprot/Varsplic, Uniprot_gn. Retry with one of them as dbname, or omit dbname to return every database within this scope.',
+    ],
+  ])('names what %s is not, as an empty success', async (dbname, detail) => {
+    const result = await xrefsCall(dbname);
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({ totalCount: 0, xrefs: [] });
+    expect(noticeOf(result)).toBe(`${lead(dbname)}: ${detail}`);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('keeps the existing notice when the list read fails, reads again later, and reuses a read that succeeds', async () => {
+    listAnswer = () => Response.json({ error: 'Service Unavailable' }, { status: 503 });
+    const failed = await xrefsCall('NotADb');
+    expect(noticeOf(failed)).toBe(`${lead('NotADb')}. ${REMEDY}`);
+    expect(listReads()).toBe(1);
+
+    listAnswer = () => Response.json(EXTERNAL_DBS);
+    const read = await xrefsCall('NotADb');
+    expect(noticeOf(read)).toContain('no name contains it');
+    expect(listReads()).toBe(2);
+
+    const reused = await xrefsCall('European Nucleotide Archive');
+    expect(noticeOf(reused)).toContain('ENA_TRANSCRIPT');
+    expect(listReads()).toBe(2);
+  });
+
+  it('describes the display-name matching on the dbname input', () => {
+    const { description } = ensemblGetXrefs.input.shape.dbname;
+    expect(description).toContain('display name');
+    // An internal name with an empty result is checked too, as the hgnc case above shows.
+    expect(description).toContain(
+      "When a filter matches nothing, it is checked against Ensembl's external database list: an internal name, in any case, is confirmed to exist;",
+    );
+    expect(description).not.toContain('is not an internal name');
+  });
+});
 
 describe('ensemblGetXrefs paging and max_results cap (issue #68)', () => {
   /** Realistic TP53 xref rows in Ensembl's order (gene-level first, then translation/pathway). */
@@ -1282,7 +1558,8 @@ describe('ensemblGetXrefs wildcard dbname rejection (issue #83)', () => {
             all_levels,
           });
           expect(result.isError).toBeUndefined();
-          expect(http.calls).toHaveLength(1);
+          // One xrefs request; an empty answer adds one database-list read (issue #95).
+          expect(http.calls).toHaveLength(payload.length ? 1 : 2);
           const url = new URL(http.calls[0]!.request.url);
           expect(url.searchParams.get('external_db')).toBe(dbname);
           expect(url.searchParams.get('all_levels')).toBe(all_levels ? '1' : null);

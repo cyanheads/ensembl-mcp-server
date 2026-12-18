@@ -2,10 +2,12 @@
  * @fileoverview The genomic region grammar shared by ensembl_get_sequence,
  * ensembl_query_region, and ensembl_predict_variant — `[species:]chr:start(-|..)end[:strand]`
  * — with pre-request checks (coordinate order, zero end, `M`/`chrM` mitochondrion aliases),
- * linear-time digit-string comparison, Ensembl coordinate-descriptor parsing, and shared
- * clipping/padding disclosure notices.
+ * the reading of a requested assembly name, linear-time digit-string comparison, Ensembl
+ * coordinate-descriptor parsing, and shared clipping/padding disclosure notices.
  * @module mcp-server/tools/region-grammar
  */
+
+import type { AssemblyNames, SpeciesMitochondrion } from '@/services/ensembl/types.js';
 
 /**
  * Species `[a-z0-9_]+` and chromosome `[\w.]+` (both case-insensitive), digit-string
@@ -227,24 +229,145 @@ export function isMitochondrionAlias(chromosome: string): boolean {
 }
 
 /**
- * Rejection text for a region or region+allele input (no species prefix) whose `M`/`chrM`
- * chromosome Ensembl does not resolve to the species' mitochondrion, naming the mitochondrion
- * when known. Shared by `ensembl_get_sequence`, `ensembl_query_region`, and
- * `ensembl_predict_variant`.
+ * The way forward when no reference region of the species is named as a mitochondrion: it may
+ * have none (dog's ROS_Cfam_1.0) or one under another name (Plasmodium's Pf3D7_MIT_v3), so
+ * neither MT nor a mitochondrial gene is a sure route.
+ */
+const NONE_NAMED_RECOVERY =
+  "The species' assembly may hold no mitochondrial sequence, or name it otherwise: where it " +
+  'holds one, ensembl_lookup_gene reports its name as the chromosome of a mitochondrially ' +
+  'encoded gene.';
+
+/**
+ * Rejection text for a region, region+allele, or HGVS input (no species prefix) whose
+ * `M`/`chrM` chromosome or reference sequence Ensembl does not resolve to the species'
+ * mitochondrion: naming the mitochondrion when a reference region is named as one, saying so
+ * when none is, and otherwise naming each lineage's usual name. On a non-default `assembly`,
+ * whose reference region names Ensembl does not list, it says the name was not looked up.
+ * Shared by `ensembl_get_sequence`, `ensembl_query_region`, and `ensembl_predict_variant`.
  */
 export function mitochondrionMessage(
   region: string,
   chromosome: string,
   species: string,
-  mitochondrion: string | undefined,
+  mitochondrion: SpeciesMitochondrion,
+  assembly?: string,
 ): string {
-  const rename = mitochondrion
-    ? `Name it ${mitochondrion} (${mitochondrion}${region.slice(chromosome.length)}).`
-    : 'Name the mitochondrion as Ensembl does for the species — MT in vertebrates, MtDNA in ' +
-      'C. elegans, Mt in Arabidopsis — or take the chromosome ensembl_lookup_gene reports for ' +
-      'a mitochondrially encoded gene.';
+  const notLookedUp = assembly
+    ? ` Ensembl lists reference region names for the default assembly only, so the mitochondrion's name on ${assembly} was not looked up.`
+    : '';
+  const rename =
+    mitochondrion.kind === 'named'
+      ? `Name it ${mitochondrion.name} (${mitochondrion.name}${region.slice(chromosome.length)}).`
+      : mitochondrion.kind === 'none_named'
+        ? `None of the reference regions Ensembl lists for ${species} is named as a mitochondrion (such as MT, Mito, MtDNA, or mitochondrion_genome). ${NONE_NAMED_RECOVERY}`
+        : 'Name the mitochondrion as Ensembl does for the species — MT in vertebrates, MtDNA in ' +
+          'C. elegans, Mt in Arabidopsis — or take the chromosome ensembl_lookup_gene reports for ' +
+          `a mitochondrially encoded gene.${notLookedUp}`;
   return (
-    `Ensembl does not resolve ${chromosome} to the mitochondrion for ${species}: it answers ` +
+    `Ensembl does not resolve ${chromosome} to the mitochondrion for ${species}${assembly ? ` on ${assembly}` : ''}: it answers ` +
     `with an unrelated sequence region or none. ${rename}`
   );
+}
+
+/**
+ * The recovery that replaces a tool's declared one, which names MT for vertebrates, when no
+ * reference region of the species is named as a mitochondrion; `undefined` keeps the declared
+ * one. Passed as `ctx.fail`'s data beside {@link mitochondrionMessage}.
+ */
+export function mitochondrionRecovery(
+  mitochondrion: SpeciesMitochondrion,
+): { recovery: { hint: string } } | undefined {
+  return mitochondrion.kind === 'none_named'
+    ? { recovery: { hint: NONE_NAMED_RECOVERY } }
+    : undefined;
+}
+
+/**
+ * UCSC names of human assemblies, which Ensembl does not list, and the coordinate system
+ * version each names. Read only for a species that lists that version.
+ */
+const UCSC_ASSEMBLIES: ReadonlyMap<string, string> = new Map([
+  ['hg19', 'GRCh37'],
+  ['hg38', 'GRCh38'],
+]);
+
+/**
+ * Spellings of the mitochondrion, lowercased. hg19's chrM (NC_001807, 16,571 bp) is not
+ * GRCh37's MT (the rCRS, 16,569 bp), so hg19 positions on it name other bases.
+ */
+const HG19_MITOCHONDRION: ReadonlySet<string> = new Set(['m', 'mt', 'chrm', 'chrmt']);
+
+/**
+ * A GRC patch release suffix (GRCh37.p13). Run only on the tools' schema-bounded `assembly`
+ * input.
+ */
+const PATCH_SUFFIX = /^(.+)\.p\d+$/i;
+
+/** How a requested assembly name reads for a species. */
+export type AssemblyChoice =
+  /** The species' default assembly: nothing is sent, as when assembly is omitted. */
+  | { kind: 'default'; name: string; notice?: string }
+  /** Another assembly the species lists, sent as `coord_system_version` spelled as listed. */
+  | { kind: 'other'; name: string; notice?: string }
+  | { kind: 'invalid'; message: string };
+
+/**
+ * Reads a requested assembly name against the names Ensembl lists for a species: a
+ * case-insensitive match, spelled as listed; then hg19/hg38 as GRCh37/GRCh38 and a dropped
+ * patch suffix, each with a notice. hg19 with the mitochondrion as `chromosome` is refused,
+ * and so is any other name, listing the accepted ones.
+ */
+export function resolveAssembly(
+  requested: string,
+  names: AssemblyNames,
+  species: string,
+  chromosome: string | undefined,
+): AssemblyChoice {
+  const accepted = [...new Set([names.defaultName, ...names.versions])];
+  const listed = (name: string) => {
+    const lower = name.toLowerCase();
+    return accepted.find((version) => version.toLowerCase() === lower);
+  };
+  const lowerRequested = requested.toLowerCase();
+  let name = listed(requested);
+  let notice: string | undefined;
+  if (name === undefined) {
+    const ucsc = UCSC_ASSEMBLIES.get(lowerRequested);
+    const unpatched = PATCH_SUFFIX.exec(requested)?.[1];
+    const viaUcsc = ucsc === undefined ? undefined : listed(ucsc);
+    const viaPatch = unpatched === undefined ? undefined : listed(unpatched);
+    if (viaUcsc !== undefined) {
+      name = viaUcsc;
+      notice = `Read assembly ${requested} as ${name}, the Ensembl name for the same chromosome coordinates.`;
+    } else if (viaPatch !== undefined) {
+      name = viaPatch;
+      notice = `Read assembly ${requested} as ${name}: a patch release keeps the chromosome coordinates of its assembly.`;
+    }
+  }
+  if (name === undefined) {
+    const aliases = [...UCSC_ASSEMBLIES]
+      .filter(([, version]) => listed(version) !== undefined)
+      .map(([ucsc, version]) => `${ucsc} for ${version}`);
+    const choices = accepted.map((v) => (v === names.defaultName ? `${v} (the default)` : v));
+    return {
+      kind: 'invalid',
+      message: `Assembly "${requested}" is not one Ensembl serves ${species} coordinates on. Name one of ${choices.join(', ')}${aliases.length > 0 ? `, or ${aliases.join(' and ')}` : ''}; a patch suffix such as .p13 is dropped.`,
+    };
+  }
+  if (
+    lowerRequested === 'hg19' &&
+    chromosome !== undefined &&
+    HG19_MITOCHONDRION.has(chromosome.toLowerCase())
+  ) {
+    return {
+      kind: 'invalid',
+      message: `Assembly hg19 cannot be read for ${chromosome}: hg19's chrM (16,571 bp) is a different mitochondrial sequence from GRCh37's MT (16,569 bp, the rCRS), the only mitochondrion Ensembl serves, so hg19 chrM positions name other bases there.`,
+    };
+  }
+  return {
+    kind: name === names.defaultName ? 'default' : 'other',
+    name,
+    ...(notice && { notice }),
+  };
 }

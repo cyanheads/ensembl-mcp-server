@@ -18,6 +18,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensemblLookupGene } from '@/mcp-server/tools/definitions/lookup-gene.tool.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { RawGeneRecord } from '@/services/ensembl/types.js';
+import { RETIRED_GENE, RETIRED_TRANSCRIPT } from '../helpers/archive-entries.js';
+import { readMarkdownText } from '../helpers/read-markdown.js';
 
 const LOOKUP_SYMBOL = /^https:\/\/rest\.ensembl\.org\/lookup\/symbol\//;
 const LOOKUP_ID = /^https:\/\/rest\.ensembl\.org\/lookup\/id/;
@@ -79,6 +81,26 @@ const REFERENCE_REGIONS = [...Array.from({ length: 22 }, (_, i) => `${i + 1}`), 
 
 const badSpecies = (species: string) =>
   Response.json({ error: `Can not find internal name for species '${species}'` }, { status: 400 });
+
+/** `POST /archive/id` entries per unversioned stable ID, as rest.ensembl.org answers them. */
+const ARCHIVE: Record<string, Record<string, unknown>> = {
+  ENSG00000238009: RETIRED_GENE,
+  ENST00000610542: RETIRED_TRANSCRIPT,
+  ENSG00000139618: {
+    id: 'ENSG00000139618',
+    is_current: '1',
+    latest: 'ENSG00000139618.19',
+    release: '116',
+    version: 19,
+    type: 'Gene',
+    assembly: 'GRCh38',
+    peptide: null,
+    possible_replacement: [],
+  },
+};
+
+/** Replaces the archive's answer for one test; reset before each. */
+let archiveAnswer: ((ids: string[]) => Response | Promise<Response>) | undefined;
 
 /** In-flight bookkeeping for the xref endpoint, reset per test. */
 let xrefEvents: string[] = [];
@@ -142,6 +164,14 @@ async function ensembl(request: Request): Promise<Response> {
     });
   }
 
+  if (parts[0] === 'archive' && parts[1] === 'id' && request.method === 'POST') {
+    // Like Ensembl: entries only for IDs it knows, echoed as sent, and null when it knows none.
+    const { id: ids } = (await request.json()) as { id: string[] };
+    if (archiveAnswer) return archiveAnswer(ids);
+    const entries = ids.flatMap((id) => (Object.hasOwn(ARCHIVE, id) ? [ARCHIVE[id]!] : []));
+    return Response.json(entries.length ? entries : null);
+  }
+
   throw new Error(`Unrouted Ensembl request: ${request.method} ${request.url}`);
 }
 
@@ -156,6 +186,7 @@ beforeEach(() => {
   xrefEvents = [];
   xrefInFlight = 0;
   xrefMaxInFlight = 0;
+  archiveAnswer = undefined;
 });
 
 afterEach(() => {
@@ -175,6 +206,13 @@ function contentText(result: ToolContractResult): string {
 
 const recoveryOf = (reason: string) =>
   ensemblLookupGene.errors!.find((e) => e.reason === reason)!.recovery;
+
+/**
+ * The recovery an ID the archive names no retirement for gets: ID advice, since an ID lookup
+ * takes no species and has no symbol spelling (issue #98).
+ */
+const ID_ADVICE =
+  'Check the ID for typos: a version suffix is already dropped from an ENS… or LRG ID, so an ID still not found is mistyped or retired. Look the gene up with the symbol field to get its current stable ID.';
 
 /** Runs a call to completion under fake timers, stepping through every retry backoff. */
 async function settle(run: Promise<ToolContractResult>): Promise<ToolContractResult> {
@@ -213,7 +251,13 @@ describe('bounded batch partitions (issue #50)', () => {
         expect(
           ((await calls[0]!.request.clone().json()) as Record<string, string[]>)[mode]!.sort(),
         ).toEqual(queries.slice(0, 20).sort());
-        expect(calls).toHaveLength(mode === 'ids' ? 1 : 20);
+        // An ids batch adds one archive read covering every miss (issue #98).
+        expect(calls).toHaveLength(mode === 'ids' ? 2 : 20);
+        if (mode === 'ids') {
+          expect(((await calls[1]!.request.clone().json()) as { id: string[] }).id).toEqual(
+            queries.slice(1, 20),
+          );
+        }
       }
     },
   );
@@ -228,7 +272,7 @@ describe('bounded batch partitions (issue #50)', () => {
           { query: 'ENSG00000139618.17', id: 'ENSG00000139618' },
           { query: 'ENSG00000141510' },
         ],
-        failed: [{ query: 'missing', reason: 'not_found', recovery: recoveryOf('not_found') }],
+        failed: [{ query: 'missing', reason: 'not_found', recovery: ID_ADVICE }],
       },
     });
     expect((await lookupIdBody()).ids).toEqual(['ENSG00000139618', 'missing', 'ENSG00000141510']);
@@ -576,7 +620,7 @@ describe('ensembl_lookup_gene batch (issues #18, #20)', () => {
     expect(http.calls).toHaveLength(1);
   });
 
-  it('makes exactly one request for an ids batch, with typed failed items', async () => {
+  it('makes one lookup request and one archive read for an ids batch, with typed failed items', async () => {
     const result = await runToolContract(ensemblLookupGene, {
       ids: ['ENSG99999999999', 'ENSG00000139618'],
     });
@@ -588,12 +632,15 @@ describe('ensembl_lookup_gene batch (issues #18, #20)', () => {
             query: 'ENSG99999999999',
             reason: 'not_found',
             error: 'ID ENSG99999999999 not found in Ensembl.',
-            recovery: recoveryOf('not_found'),
+            recovery: ID_ADVICE,
           },
         ],
       },
     });
-    expect(http.calls).toHaveLength(1);
+    expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
+      '/lookup/id',
+      '/archive/id',
+    ]);
   });
 
   it('resolves a mixed batch: direct hit, alias hit, ambiguous, patch filter, and miss', async () => {
@@ -826,14 +873,14 @@ describe('ensembl_lookup_gene versioned stable IDs (issue #41)', () => {
     expect(result.structuredContent).toMatchObject({
       error: {
         code: -32001,
-        data: { reason: 'not_found', recovery: { hint: recoveryOf('not_found') } },
+        data: { reason: 'not_found', recovery: { hint: ID_ADVICE } },
       },
     });
     expect(contentText(result)).toContain('Gene ID "ENSG99999999999.4" not found in Ensembl.');
     expect(http.calls[0]?.request.url).toBe('https://rest.ensembl.org/lookup/id/ENSG99999999999');
   });
 
-  it('resolves an ids batch in one request, each item echoing the ID as submitted', async () => {
+  it('resolves an ids batch in one lookup request, each item echoing the ID as submitted', async () => {
     const result = await runToolContract(ensemblLookupGene, {
       ids: [
         'ENSG00000139618.19',
@@ -861,10 +908,11 @@ describe('ensembl_lookup_gene versioned stable IDs (issue #41)', () => {
         query: 'ENSG99999999999.2',
         reason: 'not_found',
         error: 'ID ENSG99999999999.2 not found in Ensembl.',
-        recovery: recoveryOf('not_found'),
+        recovery: ID_ADVICE,
       },
     ]);
-    expect(http.calls).toHaveLength(1);
+    // One lookup, then one archive read for the miss (issue #98).
+    expect(http.calls).toHaveLength(2);
     expect((await lookupIdBody()).ids).toEqual([
       'ENSG00000139618',
       'ENSG00000141510',
@@ -1352,7 +1400,9 @@ describe('ensembl_lookup_gene object type (issue #67)', () => {
     expect(failed[1]!.error).toContain('Exon');
     expect(failed[1]!.recovery).toContain('ensembl_get_sequence');
     expect(failed[7]!.recovery).toBe(recoveryOf('wrong_object_type'));
-    expect(http.calls).toHaveLength(1);
+    // The lookup, then one archive read for the one not_found ID only (issue #98).
+    expect(http.calls).toHaveLength(2);
+    expect(await http.calls[1]!.request.clone().json()).toEqual({ id: ['ENSG00000000000'] });
 
     const text = contentText(result);
     expect(text).toContain('- **ENSP00000333994.3** (wrong_object_type):');
@@ -1383,8 +1433,9 @@ describe('ensembl_lookup_gene object type (issue #67)', () => {
       ['ENSE00001829867', 'wrong_object_type'],
       ['ENSG00000000000', 'not_found'],
     ]);
-    // Exactly 2 requests: expanded POST for all 4, unexpanded POST for the 3 null IDs only.
-    expect(http.calls).toHaveLength(2);
+    // Exactly 3 requests: expanded POST for all 4, unexpanded POST for the 3 null IDs only,
+    // and one archive read for the one ID still not found (issue #98).
+    expect(http.calls).toHaveLength(3);
     expect(http.calls[0]!.request.url).toBe('https://rest.ensembl.org/lookup/id?expand=1&mane=1');
     expect(http.calls[1]!.request.url).toBe('https://rest.ensembl.org/lookup/id');
     const secondBody = (await http.calls[1]!.request.clone().json()) as {
@@ -1394,6 +1445,8 @@ describe('ensembl_lookup_gene object type (issue #67)', () => {
     expect(secondBody).toEqual({
       ids: ['ENSP00000333994', 'ENSE00001829867', 'ENSG00000000000'],
     });
+    expect(http.calls[2]!.request.url).toBe('https://rest.ensembl.org/archive/id');
+    expect(await http.calls[2]!.request.clone().json()).toEqual({ id: ['ENSG00000000000'] });
   });
 
   it('spends only 1 request on expanded batch when every ID resolves', async () => {
@@ -1762,5 +1815,192 @@ describe('ensembl_lookup_gene resolved record versions (issue #87)', () => {
     const text = contentText(result);
     expect(text).toContain('**ID:** ENSG00000085563\n**Version:** 17');
     expect(text).toContain('**ID:** ENSG00000109436\n**Version:** 10');
+  });
+});
+
+describe('ensembl_lookup_gene retired stable IDs (issue #98)', () => {
+  const ARCHIVE_URL = /^https:\/\/rest\.ensembl\.org\/archive\/id$/;
+  const archiveBodies = () =>
+    Promise.all(
+      requests(ARCHIVE_URL).map(
+        async (call) => ((await call.request.clone().json()) as { id: string[] }).id,
+      ),
+    );
+  const errorOf = (result: ToolContractResult) =>
+    (result.structuredContent as { error: { message: string; data: Record<string, unknown> } })
+      .error;
+
+  it('fails a retired id as not_found naming its release, last version, and replacement on both surfaces', async () => {
+    const result = await runToolContract(ensemblLookupGene, { id: 'ENSG00000238009' });
+    const message =
+      'ENSG00000238009 is retired: last seen in Ensembl release 112 as ENSG00000238009.7. Possible replacement: ENSG00000241860 (score 0.99).';
+    const hint =
+      "Retry with ENSG00000241860, the replacement Ensembl's ID mapping proposes, after confirming it is the intended feature.";
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32001,
+        message,
+        data: {
+          reason: 'not_found',
+          retired: {
+            lastRelease: 112,
+            latest: 'ENSG00000238009.7',
+            possibleReplacements: [{ id: 'ENSG00000241860', score: 0.99 }],
+          },
+          recovery: { hint },
+        },
+      },
+    });
+    const text = readMarkdownText(contentText(result));
+    expect(text).toContain(message);
+    expect(text).toContain(hint);
+    expect(await archiveBodies()).toEqual([['ENSG00000238009']]);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('names a retired transcript with no replacement, sending the archive its unversioned ID', async () => {
+    const result = await runToolContract(ensemblLookupGene, { id: 'ENST00000610542.1' });
+    expect(errorOf(result)).toMatchObject({
+      message:
+        'ENST00000610542.1 is retired: last seen in Ensembl release 110 as ENST00000610542.1. Ensembl records no replacement.',
+      data: {
+        reason: 'not_found',
+        retired: { lastRelease: 110, latest: 'ENST00000610542.1', possibleReplacements: [] },
+        recovery: {
+          hint: 'Ensembl records no replacement for this ID. Look the gene up by symbol with ensembl_lookup_gene to find its current stable ID, if it still has one.',
+        },
+      },
+    });
+    expect(await archiveBodies()).toEqual([['ENST00000610542']]);
+  });
+
+  it('keeps the plain not_found with ID advice for an ID the archive does not know', async () => {
+    const result = await runToolContract(ensemblLookupGene, { id: 'ENSG99999999999' });
+    const error = errorOf(result);
+    expect(error).toMatchObject({
+      message: 'Gene ID "ENSG99999999999" not found in Ensembl.',
+      data: { reason: 'not_found', recovery: { hint: ID_ADVICE } },
+    });
+    expect(error.data).not.toHaveProperty('retired');
+    expect(readMarkdownText(contentText(result))).toContain(ID_ADVICE);
+    expect(await archiveBodies()).toEqual([['ENSG99999999999']]);
+  });
+
+  it.each([
+    ['an HTTP 503', () => Response.json({ error: 'Service Unavailable' }, { status: 503 })],
+    ['a body that is not a list', () => Response.json({ ENSG00000238009: 'retired' })],
+  ])(
+    'keeps the plain not_found when the archive answers %s, without retrying it',
+    async (_label, answer) => {
+      archiveAnswer = answer;
+      const result = await runToolContract(ensemblLookupGene, { id: 'ENSG00000238009' });
+      const error = errorOf(result);
+      expect(error).toMatchObject({
+        message: 'Gene ID "ENSG00000238009" not found in Ensembl.',
+        data: { reason: 'not_found', recovery: { hint: ID_ADVICE } },
+      });
+      expect(error.data).not.toHaveProperty('retired');
+      expect(requests(ARCHIVE_URL)).toHaveLength(1);
+    },
+  );
+
+  it("sends one archive request for a batch's misses, carrying the record on the retired item", async () => {
+    const result = await runToolContract(ensemblLookupGene, {
+      ids: ['ENSG00000139618', 'ENSG00000238009.7', 'ENSG99999999999'],
+    });
+    const retiredError =
+      'ENSG00000238009.7 is retired: last seen in Ensembl release 112 as ENSG00000238009.7. Possible replacement: ENSG00000241860 (score 0.99).';
+    const retiredRecovery =
+      "Retry with ENSG00000241860, the replacement Ensembl's ID mapping proposes, after confirming it is the intended feature.";
+    const { batch } = result.structuredContent as {
+      batch: { succeeded: Record<string, unknown>[]; failed: Record<string, unknown>[] };
+    };
+    expect(batch.succeeded.map((g) => g.query)).toEqual(['ENSG00000139618']);
+    expect(batch.failed).toEqual([
+      {
+        query: 'ENSG00000238009.7',
+        reason: 'not_found',
+        error: retiredError,
+        recovery: retiredRecovery,
+        retired: {
+          objectType: 'Gene',
+          lastRelease: 112,
+          latest: 'ENSG00000238009.7',
+          possibleReplacements: [{ id: 'ENSG00000241860', score: 0.99 }],
+        },
+      },
+      {
+        query: 'ENSG99999999999',
+        reason: 'not_found',
+        error: 'ID ENSG99999999999 not found in Ensembl.',
+        recovery: ID_ADVICE,
+      },
+    ]);
+    expect(await archiveBodies()).toEqual([['ENSG00000238009', 'ENSG99999999999']]);
+    const text = readMarkdownText(contentText(result));
+    expect(text).toContain(retiredError);
+    expect(text).toContain(retiredRecovery);
+    expect(text).toContain(ID_ADVICE);
+  });
+
+  it("routes a retired translation's replacement to the protein sequence, on id and on a batch item", async () => {
+    const translation = {
+      ...RETIRED_TRANSCRIPT,
+      id: 'ENSP00000000001',
+      type: 'Translation',
+      latest: 'ENSP00000000001.3',
+      possible_replacement: [{ score: 0.93, stable_id: 'ENSP00000000002' }],
+    };
+    archiveAnswer = () => Response.json([translation]);
+    const recovery =
+      'Ensembl\'s archive records this ID as object_type Translation, and its ID mapping proposes ENSP00000000002 in its place; confirm it is the intended feature. Fetch the protein sequence with ensembl_get_sequence (id ENSP00000000002, type "protein").';
+    const message =
+      'ENSP00000000001 is retired: last seen in Ensembl release 110 as ENSP00000000001.3. Possible replacement: ENSP00000000002 (score 0.93).';
+    const retired = {
+      objectType: 'Translation',
+      lastRelease: 110,
+      latest: 'ENSP00000000001.3',
+      possibleReplacements: [{ id: 'ENSP00000000002', score: 0.93 }],
+    };
+
+    const single = await runToolContract(ensemblLookupGene, { id: 'ENSP00000000001' });
+    expect(errorOf(single)).toMatchObject({
+      message,
+      data: { reason: 'not_found', retired, recovery: { hint: recovery } },
+    });
+
+    const batch = await runToolContract(ensemblLookupGene, { ids: ['ENSP00000000001'] });
+    expect(
+      (batch.structuredContent as { batch: { failed: Record<string, unknown>[] } }).batch.failed,
+    ).toEqual([
+      { query: 'ENSP00000000001', reason: 'not_found', error: message, recovery, retired },
+    ]);
+    const text = readMarkdownText(contentText(batch));
+    expect(text).toContain(recovery);
+    expect(text).toContain(
+      'Retired: Translation ID, last release 110, last version ENSP00000000001.3; possible replacements: ENSP00000000002 (score 0.93)',
+    );
+  });
+
+  it('sends no archive request for a batch whose IDs all resolve', async () => {
+    const result = await runToolContract(ensemblLookupGene, {
+      ids: ['ENSG00000139618', 'ENSG00000141510'],
+    });
+    expect(result.isError).toBeUndefined();
+    expect(requests(ARCHIVE_URL)).toHaveLength(0);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('describes the retired record on a failed batch item', () => {
+    const failed = (
+      ensemblLookupGene.output.shape.batch.unwrap().shape.failed.element as z.ZodObject
+    ).shape;
+    expect(failed.retired.description).toContain('retired');
+    const record = (failed.retired.unwrap() as z.ZodObject).shape;
+    expect(record.objectType.description).toContain('Gene, Transcript, Translation, or Exon');
+    // Ensembl echoes the ID as sent: a lowercase ID's `latest` is lowercase too.
+    expect(record.latest.description).toContain('in the letter case the ID was submitted in');
+    expect(record.latest.description).not.toContain('as that release held it');
   });
 });

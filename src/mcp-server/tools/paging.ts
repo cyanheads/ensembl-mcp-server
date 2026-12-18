@@ -9,9 +9,13 @@ import { getServerConfig } from '@/config/server-config.js';
 
 /**
  * Most rows one capped page returns. Ensembl serves overlap and xref sets with no
- * upstream paging, so the cap is the measured ~1 MB-per-surface point: 5,000 BRCA2
- * variation rows render 0.77 MB of structuredContent and 0.74 MB of content[], and
+ * upstream paging, so the cap keeps the largest measured page near 1 MB per surface
+ * (Ensembl 116): 4,842 transcript rows in 6:29500000-34499999 render 1.17 MB of
+ * structuredContent and 1.02 MB of content[], the heaviest 5,000-row page of BRCA2
+ * variation (13:32315086-32400268, offset 10000) renders 1.12 MB and 1.07 MB, and
  * 5,000 TP53 xref rows peak at 0.84 MB of structuredContent and 0.30 MB of content[].
+ * A lower cap would reject a max_results that strict mode (ENSEMBL_CLAMP_LIMITS=false)
+ * serves today.
  */
 export const PAGE_CAP = 5000;
 

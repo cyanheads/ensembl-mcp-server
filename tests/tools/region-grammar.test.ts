@@ -15,8 +15,10 @@ import {
   leadingChromosome,
   mentionsInOrder,
   mitochondrionMessage,
+  mitochondrionRecovery,
   parseEnsemblCoordDesc,
   parseRegion,
+  resolveAssembly,
   reversedMessage,
   zeroEndMessage,
 } from '@/mcp-server/tools/region-grammar.js';
@@ -69,12 +71,12 @@ describe('region-grammar characterization (existing transformations)', () => {
     expect(isMitochondrionAlias('m')).toBe(true);
     expect(isMitochondrionAlias('MT')).toBe(false);
     expect(isMitochondrionAlias('chrMT')).toBe(false);
-    expect(mitochondrionMessage('chrM:100-100/T', 'chrM', 'homo_sapiens', 'MT')).toContain(
-      'Name it MT (MT:100-100/T).',
-    );
-    expect(mitochondrionMessage('chrM:1-10', 'chrM', 'plasmodium_falciparum', undefined)).toContain(
-      'ensembl_lookup_gene',
-    );
+    expect(
+      mitochondrionMessage('chrM:100-100/T', 'chrM', 'homo_sapiens', { kind: 'named', name: 'MT' }),
+    ).toContain('Name it MT (MT:100-100/T).');
+    expect(
+      mitochondrionMessage('chrM:1-10', 'chrM', 'plasmodium_falciparum', { kind: 'unknown' }),
+    ).toContain('ensembl_lookup_gene');
   });
 });
 
@@ -257,5 +259,148 @@ describe('region-grammar bounds, descriptor parsing, and notices (issue #77)', (
       expect(growth).toBeLessThan(256);
       expect(largeCost).toBeLessThan(100_000);
     });
+  });
+});
+
+describe('assembly names (issue #100)', () => {
+  /** As `/info/assembly/{species}` lists them (Ensembl 116). */
+  const HUMAN = {
+    defaultName: 'GRCh38',
+    versions: ['GRCh38', 'GRCh37', 'NCBI36', 'NCBI35', 'NCBI34'],
+  };
+  const MOUSE = { defaultName: 'GRCm39', versions: ['GRCm39', 'GRCm38', 'NCBIM37'] };
+  const CHICKEN = {
+    defaultName: 'bGalGal1.mat.broiler.GRCg7b',
+    versions: ['bGalGal1.mat.broiler.GRCg7b'],
+  };
+  const UCSC = (from: string, to: string) =>
+    `Read assembly ${from} as ${to}, the Ensembl name for the same chromosome coordinates.`;
+  const PATCH = (from: string, to: string) =>
+    `Read assembly ${from} as ${to}: a patch release keeps the chromosome coordinates of its assembly.`;
+
+  it.each([
+    ['GRCh37', HUMAN, '7', { kind: 'other', name: 'GRCh37' }],
+    ['grch37', HUMAN, '7', { kind: 'other', name: 'GRCh37' }],
+    ['NcBi36', HUMAN, '7', { kind: 'other', name: 'NCBI36' }],
+    ['GRCh37', HUMAN, 'MT', { kind: 'other', name: 'GRCh37' }],
+    ['GRCh38', HUMAN, '7', { kind: 'default', name: 'GRCh38' }],
+    ['grch38', HUMAN, 'chrM', { kind: 'default', name: 'GRCh38' }],
+    ['grcm38', MOUSE, '11', { kind: 'other', name: 'GRCm38' }],
+    [
+      'BGALGAL1.MAT.BROILER.GRCG7B',
+      CHICKEN,
+      '1',
+      { kind: 'default', name: 'bGalGal1.mat.broiler.GRCg7b' },
+    ],
+  ] as const)('reads %s as listed, in any case, with no notice', (requested, names, chr, want) => {
+    expect(resolveAssembly(requested, names, 'a_species', chr)).toEqual(want);
+  });
+
+  it.each([
+    ['hg19', '7', { kind: 'other', name: 'GRCh37', notice: UCSC('hg19', 'GRCh37') }],
+    ['HG19', 'chr7', { kind: 'other', name: 'GRCh37', notice: UCSC('HG19', 'GRCh37') }],
+    ['hg19', undefined, { kind: 'other', name: 'GRCh37', notice: UCSC('hg19', 'GRCh37') }],
+    ['hg38', '7', { kind: 'default', name: 'GRCh38', notice: UCSC('hg38', 'GRCh38') }],
+    // hg38's chrM is the rCRS, GRCh38's MT: only hg19 is refused with the mitochondrion.
+    ['hg38', 'chrM', { kind: 'default', name: 'GRCh38', notice: UCSC('hg38', 'GRCh38') }],
+    ['GRCh37.p13', '7', { kind: 'other', name: 'GRCh37', notice: PATCH('GRCh37.p13', 'GRCh37') }],
+    [
+      'grch38.P14',
+      'MT',
+      { kind: 'default', name: 'GRCh38', notice: PATCH('grch38.P14', 'GRCh38') },
+    ],
+  ] as const)('reads %s (chromosome %s) with a notice', (requested, chr, want) => {
+    expect(resolveAssembly(requested, HUMAN, 'homo_sapiens', chr)).toEqual(want);
+  });
+
+  it.each(['chrM', 'CHRM', 'M', 'm', 'MT', 'mt', 'chrMT'])(
+    'refuses hg19 with the mitochondrion %s, whose hg19 sequence is not GRCh37 MT',
+    (chr) => {
+      expect(resolveAssembly('hg19', HUMAN, 'homo_sapiens', chr)).toEqual({
+        kind: 'invalid',
+        message: `Assembly hg19 cannot be read for ${chr}: hg19's chrM (16,571 bp) is a different mitochondrial sequence from GRCh37's MT (16,569 bp, the rCRS), the only mitochondrion Ensembl serves, so hg19 chrM positions name other bases there.`,
+      });
+    },
+  );
+
+  it('reads hg19 with a chromosome that only starts like the mitochondrion', () => {
+    expect(resolveAssembly('hg19', HUMAN, 'homo_sapiens', 'MTX')).toMatchObject({
+      kind: 'other',
+      name: 'GRCh37',
+    });
+  });
+
+  it.each([
+    [
+      'T2T-CHM13',
+      HUMAN,
+      'homo_sapiens',
+      'Assembly "T2T-CHM13" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38; a patch suffix such as .p13 is dropped.',
+    ],
+    [
+      'GRCg6a',
+      CHICKEN,
+      'gallus_gallus',
+      'Assembly "GRCg6a" is not one Ensembl serves gallus_gallus coordinates on. Name one of bGalGal1.mat.broiler.GRCg7b (the default); a patch suffix such as .p13 is dropped.',
+    ],
+    [
+      'hg19',
+      MOUSE,
+      'mus_musculus',
+      'Assembly "hg19" is not one Ensembl serves mus_musculus coordinates on. Name one of GRCm39 (the default), GRCm38, NCBIM37; a patch suffix such as .p13 is dropped.',
+    ],
+    [
+      'GRCh39.p1',
+      HUMAN,
+      'homo_sapiens',
+      'Assembly "GRCh39.p1" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38; a patch suffix such as .p13 is dropped.',
+    ],
+  ] as const)(
+    'refuses %s, listing what the species takes',
+    (requested, names, species, message) => {
+      expect(resolveAssembly(requested, names, species, '1')).toEqual({ kind: 'invalid', message });
+    },
+  );
+
+  it.each(['GRCh37.p', 'GRCh37p13', 'GRCh37.p13x', 'hg19.p13', ' GRCh37'])(
+    'refuses %s, which is neither a listed name nor one with a patch suffix',
+    (requested) => {
+      expect(resolveAssembly(requested, HUMAN, 'homo_sapiens', '7').kind).toBe('invalid');
+    },
+  );
+
+  it('keeps the default-assembly mitochondrion message and says when another assembly skipped the name lookup', () => {
+    expect(
+      mitochondrionMessage('chrM:1-10', 'chrM', 'homo_sapiens', { kind: 'named', name: 'MT' }),
+    ).toBe(
+      'Ensembl does not resolve chrM to the mitochondrion for homo_sapiens: it answers with an unrelated sequence region or none. Name it MT (MT:1-10).',
+    );
+    expect(
+      mitochondrionMessage('chrM:1-10', 'chrM', 'homo_sapiens', { kind: 'unknown' }, 'GRCh37'),
+    ).toBe(
+      "Ensembl does not resolve chrM to the mitochondrion for homo_sapiens on GRCh37: it answers with an unrelated sequence region or none. Name the mitochondrion as Ensembl does for the species — MT in vertebrates, MtDNA in C. elegans, Mt in Arabidopsis — or take the chromosome ensembl_lookup_gene reports for a mitochondrially encoded gene. Ensembl lists reference region names for the default assembly only, so the mitochondrion's name on GRCh37 was not looked up.",
+    );
+  });
+
+  /**
+   * Dog's ROS_Cfam_1.0 holds no mitochondrion; Plasmodium's is Pf3D7_MIT_v3, a name the
+   * recognizer does not read as one. Both list no region named as a mitochondrion.
+   */
+  it('says when no reference region is named as a mitochondrion, never offering MT, and keeps the generic text when the regions could not be read', () => {
+    const hint =
+      "The species' assembly may hold no mitochondrial sequence, or name it otherwise: where it holds one, ensembl_lookup_gene reports its name as the chromosome of a mitochondrially encoded gene.";
+    const noneNamed = mitochondrionMessage('M:g.100_101insA', 'M', 'canis_lupus_familiaris', {
+      kind: 'none_named',
+    });
+    expect(noneNamed).toBe(
+      `Ensembl does not resolve M to the mitochondrion for canis_lupus_familiaris: it answers with an unrelated sequence region or none. None of the reference regions Ensembl lists for canis_lupus_familiaris is named as a mitochondrion (such as MT, Mito, MtDNA, or mitochondrion_genome). ${hint}`,
+    );
+    expect(noneNamed).not.toContain('in vertebrates');
+    expect(mitochondrionRecovery({ kind: 'none_named' })).toEqual({ recovery: { hint } });
+    expect(mitochondrionRecovery({ kind: 'named', name: 'MT' })).toBeUndefined();
+    expect(mitochondrionRecovery({ kind: 'unknown' })).toBeUndefined();
+    expect(mitochondrionMessage('chrM:1-10', 'chrM', 'homo_sapiens', { kind: 'unknown' })).toBe(
+      'Ensembl does not resolve chrM to the mitochondrion for homo_sapiens: it answers with an unrelated sequence region or none. Name the mitochondrion as Ensembl does for the species — MT in vertebrates, MtDNA in C. elegans, Mt in Arabidopsis — or take the chromosome ensembl_lookup_gene reports for a mitochondrially encoded gene.',
+    );
   });
 });

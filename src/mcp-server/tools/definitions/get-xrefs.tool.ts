@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retired-id.js';
 import {
   applyPageCap,
   cappedMaxResultsSchema,
@@ -15,6 +16,7 @@ import {
 } from '@/mcp-server/tools/paging.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
+import type { ExternalDbMatch } from '@/services/ensembl/types.js';
 
 const XrefEntrySchema = z.object({
   dbname: z
@@ -56,6 +58,40 @@ const XrefEntrySchema = z.object({
     ),
 });
 
+/**
+ * The empty-result notice for a dbname filter, by how it compares with Ensembl's external
+ * database names; `match` is undefined when that list could not be read.
+ */
+function dbnameEmptyNotice(
+  id: string,
+  dbname: string,
+  match: ExternalDbMatch | undefined,
+  remedy: string,
+): string {
+  const lead = `No cross-references found for ${id} with dbname filter "${dbname}"`;
+  const notName = 'it is not an Ensembl external database name';
+  switch (match?.kind) {
+    case undefined:
+      return `${lead}. ${remedy}`;
+    case 'exact':
+      return `${lead}: ${match.name} is an Ensembl external database, but ${id} has no reference in it within this scope. ${remedy}`;
+    case 'mapped':
+      return `${lead}, which matched the Ensembl external database ${match.name}: ${id} has no reference in it within this scope. ${remedy}`;
+    case 'ambiguous':
+      return `${lead}: ${notName}, and it matches ${match.names.length} of them by name or display name: ${match.names.join(', ')}. Retry with one of them as dbname.`;
+    case 'unknown': {
+      const { containing, containingCount } = match;
+      if (containing.length === 0)
+        return `${lead}: ${notName}, and no name contains it. Omit dbname to return every database within this scope.`;
+      const listed =
+        containingCount > containing.length
+          ? `${containingCount} names contain it; the first ${containing.length}`
+          : 'Names containing it';
+      return `${lead}: ${notName}. ${listed}: ${containing.join(', ')}. Retry with one of them as dbname, or omit dbname to return every database within this scope.`;
+    }
+  }
+}
+
 export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
   title: 'Get Cross-Database References',
   description:
@@ -73,7 +109,7 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
       .string()
       .optional()
       .describe(
-        'Filter to one specific external database by its Ensembl internal name (no % wildcards). Examples: HGNC (HGNC gene ID), Uniprot_gn (UniProt gene name), Uniprot/SWISSPROT (reviewed UniProt accession, on the translation), EntrezGene (NCBI Gene ID), MIM_GENE (OMIM disease gene), RefSeq_mRNA (NCBI RefSeq transcript), Reactome_gene (gene pathways), Reactome (translation pathways), GO (Gene Ontology terms). Transcript/translation references may require all_levels=true or the specific feature ID. Omit to return every database within the selected scope.',
+        "Filter to one specific external database by its Ensembl internal name (no % wildcards). Examples: HGNC (HGNC gene ID), Uniprot_gn (UniProt gene name), Uniprot/SWISSPROT (reviewed UniProt accession, on the translation), EntrezGene (NCBI Gene ID), MIM_GENE (OMIM disease gene), RefSeq_mRNA (NCBI RefSeq transcript), Reactome_gene (gene pathways), Reactome (translation pathways), GO (Gene Ontology terms). Transcript/translation references may require all_levels=true or the specific feature ID. Omit to return every database within the selected scope. When a filter matches nothing, it is checked against Ensembl's external database list: an internal name, in any case, is confirmed to exist; a display name or other spelling of exactly one internal name (UniProtKB/Swiss-Prot) is queried as that name; and the notice says which, or lists the candidate names.",
       ),
     all_levels: z
       .boolean()
@@ -145,7 +181,7 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The Ensembl stable ID was not found. An empty cross-reference list remains successful.',
+      when: "The Ensembl stable ID was not found. An empty cross-reference list remains successful. For an ID Ensembl retired, the message and data.retired name the last release that held it, its last version, and the replacements Ensembl's archive records; data.retired also names its object type.",
       recovery:
         'Use ensembl_lookup_gene to verify the stable ID is current and valid. A version suffix is already dropped from an ENS… or LRG ID, so an ID still not found is mistyped or retired.',
     },
@@ -175,15 +211,24 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
     }
     const service = getEnsemblService();
 
-    const xrefs = await service
-      .getXrefsById(input.id.trim(), dbname, ctx, input.all_levels)
-      .catch((err: unknown) => {
+    const query = (db: string | undefined) =>
+      service.getXrefsById(input.id.trim(), db, ctx, input.all_levels).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         if (/not found/i.test(msg)) {
-          throw ctx.fail('not_found', `ID "${input.id}" not found in Ensembl.`);
+          const retired = retiredIdOf(err);
+          throw retired
+            ? ctx.fail('not_found', retiredIdMessage(input.id, retired), retiredIdData(retired))
+            : ctx.fail('not_found', `ID "${input.id}" not found in Ensembl.`);
         }
         throw err;
       });
+    let xrefs = await query(dbname);
+
+    // Ensembl matches dbname only against its internal names, ignoring case, and answers any
+    // other string with an empty list. Only then is dbname checked against Ensembl's list.
+    const match =
+      dbname && xrefs.length === 0 ? await service.matchExternalDb(dbname, ctx) : undefined;
+    if (match?.kind === 'mapped') xrefs = await query(match.name);
 
     // 0 or a value above the cap asks for as many cross-references as one page holds.
     // Strict mode rejects a value above the cap at the schema, so only 0 is clamped there.
@@ -208,9 +253,16 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
         ? `Try a more specific feature ID${dbname ? ' or remove the dbname filter within this scope' : ''}.`
         : `Try all_levels=true to include child-object references, or a more specific feature ID.${dbname ? ' Remove the dbname filter to see other databases within this scope.' : ''}`;
       fragments.push(
-        `No cross-references found for ${input.id}${dbname ? ` with dbname filter "${dbname}"` : ''}. ${remedy}`,
+        dbname
+          ? dbnameEmptyNotice(input.id, dbname, match, remedy)
+          : `No cross-references found for ${input.id}. ${remedy}`,
       );
-    } else if (input.offset >= totalCount) {
+    } else if (match?.kind === 'mapped') {
+      fragments.push(
+        `dbname "${dbname}" is not an Ensembl external database name; it matched ${match.name}, whose cross-references are returned.`,
+      );
+    }
+    if (totalCount > 0 && input.offset >= totalCount) {
       fragments.push(pastEndNotice('cross-references', input.offset, totalCount));
     }
     if (clampNotice) {
