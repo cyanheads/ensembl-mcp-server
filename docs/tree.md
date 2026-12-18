@@ -1,6 +1,6 @@
 # ensembl-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 06:30:40
+Generated on: 2026-12-18 13:55:30
 
 ```text
 ensembl-mcp-server/
@@ -157,18 +157,19 @@ ensembl-mcp-server/
 │   │   │       ├── gene.resource.ts
 │   │   │       ├── species.resource.ts
 │   │   │       └── transcript.resource.ts
-│   │   └── tools/
-│   │       ├── definitions/
-│   │       │   ├── get-homology.tool.ts
-│   │       │   ├── get-sequence.tool.ts
-│   │       │   ├── get-xrefs.tool.ts
-│   │       │   ├── list-species.tool.ts
-│   │       │   ├── lookup-gene.tool.ts
-│   │       │   ├── predict-variant.tool.ts
-│   │       │   └── query-region.tool.ts
-│   │       ├── paging.ts
-│   │       ├── region-grammar.ts
-│   │       └── render-heading.ts
+│   │   ├── tools/
+│   │   │   ├── definitions/
+│   │   │   │   ├── get-homology.tool.ts
+│   │   │   │   ├── get-sequence.tool.ts
+│   │   │   │   ├── get-xrefs.tool.ts
+│   │   │   │   ├── list-species.tool.ts
+│   │   │   │   ├── lookup-gene.tool.ts
+│   │   │   │   ├── predict-variant.tool.ts
+│   │   │   │   └── query-region.tool.ts
+│   │   │   ├── paging.ts
+│   │   │   ├── region-grammar.ts
+│   │   │   └── render-heading.ts
+│   │   └── retired-id.ts
 │   ├── services/
 │   │   └── ensembl/
 │   │       ├── ensembl-service.ts
@@ -181,6 +182,8 @@ ensembl-mcp-server/
 │   │   ├── markdown-parity.test.ts
 │   │   └── tool-wire-contract.test.ts
 │   ├── helpers/
+│   │   ├── archive-entries.ts
+│   │   ├── external-dbs.ts
 │   │   └── read-markdown.ts
 │   ├── prompts/
 │   │   └── gene-dossier.prompt.test.ts
@@ -206,7 +209,8 @@ ensembl-mcp-server/
 │   │   ├── query-region.tool.test.ts
 │   │   ├── query-region.upstream.test.ts
 │   │   └── region-grammar.test.ts
-│   └── index.test.ts
+│   ├── index.test.ts
+│   └── retired-id.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

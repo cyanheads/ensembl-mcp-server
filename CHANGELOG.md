@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.5](changelog/0.7.x/0.7.5.md) — 2026-12-18
+
+Region tools and variant prediction accept an assembly (GRCh37 and others), retired stable IDs name the release and replacements, sequences take repeat and feature masks, and VEP consequences and paralogue rows are ordered so the primary transcripts and closest paralogues come first.
+
 ## [0.7.4](changelog/0.7.x/0.7.4.md) — 2026-12-14
 
 Validate HTTP 200 containers, check region bounds and clipping/N-padding, guard VEP aliases/alleles/HGVS versions, disambiguate homology symbols, expose version and release fields, and fix exon, strand-0, xref, and dossier edge cases.
