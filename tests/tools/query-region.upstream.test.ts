@@ -16,6 +16,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ensemblQueryRegion } from '@/mcp-server/tools/definitions/query-region.tool.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
+import { MOUSE_ASSEMBLY } from '../helpers/mouse-assembly.js';
 import { readMarkdownText } from '../helpers/read-markdown.js';
 
 const OVERLAP = /^https:\/\/rest\.ensembl\.org\/overlap\/region\//;
@@ -1662,6 +1663,42 @@ describe('ensembl_query_region on another assembly (issue #100)', () => {
       ]);
     },
   );
+
+  it.each([
+    ['MM10', 'GRCm38', '&coord_system_version=GRCm38', 1],
+    ['mM39', 'GRCm39', '', 0],
+  ] as const)('reads mouse overlaps on %s', async (assembly, name, query, maps) => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: () => Response.json(MOUSE_ASSEMBLY) },
+      { match: OVERLAP, respond: () => Response.json([]) },
+      {
+        match: (request: Request) =>
+          new URL(request.url).pathname === '/info/assembly/mus_musculus/12',
+        respond: () => Response.json({ length: 120_000_000, assembly_name: name }),
+      },
+      {
+        match: MAP,
+        respond: () =>
+          Response.json({ mappings: [piece([56741761, 56741771], [56788546, 56788556], '12')] }),
+      },
+    );
+    const region = '12:56741761-56741771';
+    const result = await runToolContract(ensemblQueryRegion, {
+      species: 'mus_musculus',
+      region,
+      assembly,
+    });
+    const notice = `Read assembly ${assembly} as ${name}, the Ensembl name for the same chromosome coordinates.`;
+    expect(result.structuredContent).toMatchObject({
+      assemblyName: name,
+      notice: expect.stringContaining(notice),
+    });
+    expect(readMarkdownText(textOf(result))).toContain(notice);
+    expect(urls()).toContain(
+      `/overlap/region/mus_musculus/${encodeURIComponent(region)}?feature=gene${query}`,
+    );
+    expect(requests(MAP)).toBe(maps);
+  });
 
   it('reads hg19 as GRCh37 with a notice', async () => {
     routeGrch37();

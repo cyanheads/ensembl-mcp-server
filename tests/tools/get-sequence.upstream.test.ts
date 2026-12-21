@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ensemblGetSequence } from '@/mcp-server/tools/definitions/get-sequence.tool.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import { RETIRED_GENE } from '../helpers/archive-entries.js';
+import { MOUSE_ASSEMBLY } from '../helpers/mouse-assembly.js';
 import { readMarkdownText } from '../helpers/read-markdown.js';
 
 const SEQUENCE_ID = /^https:\/\/rest\.ensembl\.org\/sequence\/id\//;
@@ -2142,6 +2143,45 @@ describe('ensembl_get_sequence on another assembly (issue #100)', () => {
     seq: 'GATTTCACTGT',
   };
   const BRAF_REGION = encodeURIComponent('7:140453130-140453140');
+
+  it.each([
+    [
+      'MM10',
+      'GRCm38',
+      'MT:100-110',
+      'chromosome:GRCm38:MT:100:110:1',
+      'AGAGGTAAAAT',
+      '?coord_system_version=GRCm38',
+    ],
+    [
+      'mM39',
+      'GRCm39',
+      '12:56741761-56741771',
+      'chromosome:GRCm39:12:56741761:56741771:1',
+      'GTCCTGTGCTC',
+      '',
+    ],
+  ])('reads mouse sequence on %s', async (assembly, name, id, returned, seq, query) => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: () => Response.json(MOUSE_ASSEMBLY) },
+      {
+        match: SEQUENCE_REGION,
+        respond: () => Response.json({ id: returned, molecule: 'dna', seq }),
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, {
+      species: 'mus_musculus',
+      id,
+      assembly,
+    });
+    const notice = `Read assembly ${assembly} as ${name}, the Ensembl name for the same chromosome coordinates.`;
+    expect(result.structuredContent).toMatchObject({ id: returned, seq, notice });
+    expect(readMarkdownText(textOf(result))).toContain(notice);
+    expect(urls()).toEqual([
+      '/info/assembly/mus_musculus',
+      `/sequence/region/mus_musculus/${encodeURIComponent(id)}${query}`,
+    ]);
+  });
 
   it('reads hg19 as GRCh37: the GRCh37 bases, an id naming GRCh37, and the normalization notice', async () => {
     http.route(

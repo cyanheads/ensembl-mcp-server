@@ -8,6 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retired-id.js';
 import {
+  ASSEMBLY_NAMES,
   clippedRegionNotice,
   compareDigitStrings,
   flankPaddingNotice,
@@ -26,14 +27,12 @@ import {
 } from '@/mcp-server/tools/region-grammar.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
+import { RETRY_HINT, UNKNOWN_SPECIES } from '@/services/ensembl/error-patterns.js';
 import type { IdSequenceOptions, SequenceRecord } from '@/services/ensembl/types.js';
 
 const SEQUENCE_TYPES = ['genomic', 'cdna', 'cds', 'protein'] as const;
 
 const MASK_MODES = ['soft', 'hard', 'features'] as const;
-
-/** Ensembl's rejection of an unknown species; it quotes the name it could not find. */
-const UNKNOWN_SPECIES = /can not find internal name for species/i;
 
 export const ensemblGetSequence = tool('ensembl_get_sequence', {
   title: 'Get Sequence',
@@ -102,15 +101,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       .max(100)
       .optional()
       .describe(
-        'Genome assembly a region id is on, for coordinates from an older reference (e.g. ' +
-          'GRCh37 or hg19). Omit it, or give the species default (GRCh38 for human), to read ' +
-          'the region on the default assembly. Takes an assembly Ensembl lists for the species ' +
-          '(human: GRCh38, GRCh37, NCBI36, NCBI35, NCBI34; mouse: GRCm39, GRCm38, NCBIM37) in any ' +
-          'letter case; hg19 and hg38 read as GRCh37 and GRCh38, and a patch suffix (GRCh37.p13) ' +
-          'is dropped. Any other name fails as invalid_assembly, and so does hg19 with the ' +
-          'mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT. The returned ' +
-          'id names the assembly served (chromosome:GRCh37:…). Unused for stable IDs, whose ' +
-          'sequence Ensembl serves on the default assembly; notice says so.',
+        `Genome assembly a region id is on, for coordinates from an older reference (e.g. GRCh37 or hg19). Omit it, or give the species default (GRCh38 for human), to read the region on the default assembly. ${ASSEMBLY_NAMES} The returned id names the assembly served (chromosome:GRCh37:…). Unused for stable IDs, whose sequence Ensembl serves on the default assembly; notice says so.`,
       ),
     expand_5prime: z
       .number()
@@ -283,14 +274,18 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     {
       reason: 'invalid_assembly',
       code: JsonRpcErrorCode.ValidationError,
-      when:
-        'assembly names no assembly Ensembl lists for the species of a region id, even read as ' +
-        'GRCh37/GRCh38 (hg19/hg38) or without a patch suffix, or is hg19 with the mitochondrion ' +
-        "(chrM, M, MT), whose hg19 sequence is not GRCh37's MT.",
+      when: 'For a region id, the species has no listed assembly matching the name, even after resolving a UCSC alias (hg19/hg38 or mm10/mm39) or dropping a patch suffix. Also applies to hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.',
       recovery:
         'Name an assembly the error message lists for the species (human: GRCh38, GRCh37, ' +
         'NCBI36, NCBI35, NCBI34), or omit assembly for the default. GRCh37 MT is the rCRS, so ' +
         'hg19 chrM positions need converting to it first.',
+    },
+    {
+      reason: 'assembly_check_failed',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Ensembl returned an unrecognized error during a required assembly or mitochondrial alias check.',
+      recovery: RETRY_HINT,
     },
   ],
 

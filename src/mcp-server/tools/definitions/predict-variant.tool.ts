@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
+  ASSEMBLY_NAMES,
   isMitochondrionAlias,
   mitochondrionMessage,
   mitochondrionRecovery,
@@ -14,10 +15,8 @@ import {
 } from '@/mcp-server/tools/region-grammar.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
+import { RETRY_HINT, UNKNOWN_SPECIES } from '@/services/ensembl/error-patterns.js';
 import type { MappedSegment, VepConsequence, VepRecord } from '@/services/ensembl/types.js';
-
-/** Ensembl's rejection of a species it does not know, on every VEP endpoint. */
-const UNKNOWN_SPECIES = /can not find internal name for species/i;
 
 const COMPLEMENT = { A: 'T', C: 'G', G: 'C', T: 'A' } as const;
 
@@ -422,7 +421,7 @@ const VepResultSchema = z.object({
       ),
     )
     .describe(
-      'Per-transcript consequence details, one row per transcript and allele, capped to max_transcript_consequences. Ordered MANE Select (maneSelect) first, then Ensembl canonical, then by impact (HIGH, MODERATE, LOW, MODIFIER, then none), with ties in the order Ensembl sends them (transcript ID), so the cap keeps the primary transcripts of every overlapping gene. transcriptConsequencesTotal reports the full count.',
+      'One row per transcript and allele. Ordered MANE Select (maneSelect) first, then Ensembl canonical, then by impact (HIGH, MODERATE, LOW, MODIFIER, then none), with ties in the order Ensembl sends them (transcript ID). The cap keeps the leading rows per record and can omit primary transcripts for variants with multiple alternate alleles or several overlapping genes. Compare the row count with transcriptConsequencesTotal. Set max_transcript_consequences to 0 for all rows.',
     ),
   transcriptConsequencesTotal: z
     .number()
@@ -472,18 +471,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       .max(100)
       .optional()
       .describe(
-        'Genome assembly a region+allele position is on, for coordinates from an older reference ' +
-          '(e.g. GRCh37 or hg19). VEP annotates the default assembly only (GRCh38 for human), so ' +
-          "the position is first mapped there with Ensembl's assembly map: the response reports " +
-          'the mapped position, and notice names both. A position that maps to no single gap-free ' +
-          'piece of the default assembly fails as unmappable_region. Omit it, or give the ' +
-          'default, to read the position on the default assembly. Takes an assembly Ensembl lists ' +
-          'for the species (human: GRCh38, GRCh37, NCBI36, NCBI35, NCBI34; mouse: GRCm39, GRCm38, ' +
-          'NCBIM37) in any letter case; hg19 and hg38 read as GRCh37 and GRCh38, and a patch ' +
-          'suffix (GRCh37.p13) is dropped. Any other name fails as invalid_assembly, and so does ' +
-          'hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT. ' +
-          'Unused for HGVS (a genomic g. position included) and rsID input, which Ensembl reads ' +
-          'on the default assembly; notice says so.',
+        `Genome assembly a region+allele position is on, for coordinates from an older reference (e.g. GRCh37 or hg19). VEP annotates the default assembly only (GRCh38 for human), so the position is first mapped there with Ensembl's assembly map: the response reports the mapped position, and notice names both. A position that maps to no single gap-free piece of the default assembly fails as unmappable_region. Omit it, or give the default, to read the position on the default assembly. ${ASSEMBLY_NAMES} Unused for HGVS (a genomic g. position included) and rsID input, which Ensembl reads on the default assembly; notice says so.`,
       ),
     max_transcript_consequences: z
       .number()
@@ -574,14 +562,25 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     {
       reason: 'invalid_assembly',
       code: JsonRpcErrorCode.ValidationError,
-      when:
-        'For region+allele input, assembly names no assembly Ensembl lists for the species, even ' +
-        'read as GRCh37/GRCh38 (hg19/hg38) or without a patch suffix, or is hg19 with the ' +
-        "mitochondrion (chrM, M, MT), whose hg19 sequence is not GRCh37's MT.",
+      when: 'For region+allele input, the species has no listed assembly matching the name, even after resolving a UCSC alias (hg19/hg38 or mm10/mm39) or dropping a patch suffix. Also applies to hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.',
       recovery:
         'Name an assembly the error message lists for the species (human: GRCh38, GRCh37, ' +
         'NCBI36, NCBI35, NCBI34), or omit assembly for the default. GRCh37 MT is the rCRS, so ' +
         'hg19 chrM positions need converting to it first.',
+    },
+    {
+      reason: 'assembly_check_failed',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Ensembl returned an unrecognized error during a required assembly check, mitochondrial alias check, or coordinate mapping.',
+      recovery: RETRY_HINT,
+    },
+    {
+      reason: 'vep_assembly_mismatch',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The assembly configured by VEP disagrees with its database.',
+      recovery: RETRY_HINT,
     },
     {
       reason: 'unmappable_region',
@@ -844,9 +843,9 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
      * VEP returns the full consequence + colocated-variant set; cap post-fetch so common
      * calls stay compact by default while the totals stay truthful. A cap of 0 (or
      * include_all_colocated_pubmed for the nested PubMed lists) disables it. Each record's
-     * consequences are ordered first, capped or not, so the cap keeps the primary transcripts
-     * Ensembl's transcript-ID order can push past it. `results` keeps Ensembl's order for the
-     * version notice above, which scans every row.
+     * consequences are ordered before the cap. Multiple alleles or genes can put even
+     * canonical rows beyond it. Keep Ensembl's order in `results` for the version notice
+     * above, which scans every row.
      */
     const capConsequences = input.max_transcript_consequences > 0;
     const capPubmed = input.max_pubmed_ids_per_variant > 0 && !input.include_all_colocated_pubmed;

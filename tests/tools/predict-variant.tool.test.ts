@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensemblPredictVariant } from '@/mcp-server/tools/definitions/predict-variant.tool.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { VepRecord } from '@/services/ensembl/types.js';
+import { MOUSE_ASSEMBLY } from '../helpers/mouse-assembly.js';
 import { readMarkdownText } from '../helpers/read-markdown.js';
 
 const mockPredictVariantHgvs = vi.fn();
@@ -2470,7 +2471,16 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       },
     );
 
-    it("leads rs334 with HBB's MANE rows, then each overlapping gene's canonical rows", async () => {
+    it('describes a per-record cap that can omit primary transcripts', () => {
+      const description =
+        ensemblPredictVariant.output.shape.results.element.shape.transcriptConsequences.description;
+      expect(description).toContain('leading rows per record');
+      expect(description).toContain('omit primary transcripts');
+      expect(description).toContain('transcriptConsequencesTotal');
+      expect(description).toContain('max_transcript_consequences to 0');
+    });
+
+    it("leads rs334 with HBB's MANE rows, then canonical rows up to the cap", async () => {
       /** The HBB locus at GRCh38 11:5227002 in Ensembl's order: [transcript, impact, canonical, MANE]. */
       const locus: [string, string, boolean, string?][] = [
         ['ENST00000335295', 'MODERATE', true, 'NM_000518.5'],
@@ -2497,6 +2507,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
         transcript_consequences: locus.flatMap(([transcript_id, impact, canonical, mane]) =>
           ['A', 'C', 'G'].map((variant_allele) => ({
             transcript_id,
+            ...(transcript_id === 'ENST00000759072' && { gene_id: 'ENSG00000298932' }),
             variant_allele,
             impact,
             consequence_terms: ['missense_variant'],
@@ -2522,6 +2533,32 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
         'ENST00000644706/G',
         'ENST00000759072/A',
       ]);
+
+      const nine = await runToolContract(ensemblPredictVariant, {
+        variant: 'rs334',
+        max_transcript_consequences: 9,
+      });
+      const all = await runToolContract(ensemblPredictVariant, {
+        variant: 'rs334',
+        max_transcript_consequences: 0,
+      });
+      const full = (all.structuredContent as Structured).results[0]!;
+      const limited = (nine.structuredContent as Structured).results[0]!;
+      expect(full.transcriptConsequences).toHaveLength(66);
+      expect(rowKeys(full.transcriptConsequences).slice(9, 12)).toEqual([
+        'ENST00000759072/A',
+        'ENST00000759072/C',
+        'ENST00000759072/G',
+      ]);
+      expect(limited.transcriptConsequencesTotal).toBe(66);
+      expect(full.transcriptConsequences[9]?.geneId).toBe('ENSG00000298932');
+      expect(limited.transcriptConsequences.map((row) => row.geneId)).not.toContain(
+        'ENSG00000298932',
+      );
+      expect(limited.transcriptConsequences).toEqual(full.transcriptConsequences.slice(0, 9));
+      expect(out.transcriptConsequences).toEqual(full.transcriptConsequences.slice(0, 10));
+      expect(headingOrder(contentText(nine))).toEqual(headingOrder(contentText(all)).slice(0, 9));
+      expect(readMarkdownText(contentText(nine))).toContain('Transcript consequences (9 of 66)');
     });
 
     it('sorts by MANE Select, then canonical, then impact, keeping ties in Ensembl order', async () => {
@@ -2883,6 +2920,61 @@ describe('ensemblPredictVariant region+allele on another assembly (issue #100)',
         },
       },
     );
+
+  it.each([
+    ['MM10', 'GRCm38', 56788546, 1],
+    ['mM39', 'GRCm39', 56741761, 0],
+  ] as const)(
+    'sends the mapped or default mouse position to VEP for %s',
+    async (assembly, name, position, maps) => {
+      http.route(
+        { match: ASSEMBLY_SPECIES, respond: () => Response.json(MOUSE_ASSEMBLY) },
+        {
+          match: REGION_INFO,
+          respond: () => Response.json({ length: 120_000_000, assembly_name: name }),
+        },
+        {
+          match: MAP,
+          respond: () =>
+            Response.json({ mappings: [piece('12', [56741761, 56741761], [56788546, 56788546])] }),
+        },
+        { match: VEP, respond: () => Response.json([]) },
+      );
+      const result = await runToolContract(ensemblPredictVariant, {
+        species: 'mus_musculus',
+        variant: '12:56741761-56741761/-',
+        assembly,
+      });
+      const notice = `Read assembly ${assembly} as ${name}, the Ensembl name for the same chromosome coordinates.`;
+      expect(noticeOf(result)).toContain(notice);
+      expect(readMarkdownText(textOf(result))).toContain(notice);
+      expect(urls().filter((url) => url.startsWith('/map/'))).toHaveLength(maps);
+      expect(urls().at(-1)).toBe(
+        `/vep/mus_musculus/region/12%3A${position}%3A${position}%3A1/-?hgvs=1&canonical=1&mane=1`,
+      );
+    },
+  );
+
+  it('accepts mm10 MT but stops before VEP if the position has no mapping', async () => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: () => Response.json(MOUSE_ASSEMBLY) },
+      {
+        match: REGION_INFO,
+        respond: () => Response.json({ length: 16299, assembly_name: 'GRCm38' }),
+      },
+      { match: MAP, respond: () => Response.json({ mappings: [] }) },
+    );
+    const result = await runToolContract(ensemblPredictVariant, {
+      species: 'mus_musculus',
+      variant: 'MT:100-100/-',
+      assembly: 'mm10',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'unmappable_region' } },
+    });
+    expect(textOf(result)).toContain('GRCm38 MT:100 does not map to GRCm39');
+    expect(urls().at(-1)).toBe('/map/mus_musculus/GRCm38/MT%3A100..100/GRCm39');
+  });
 
   it('maps GRCh37 BRAF V600E to its GRCh38 position before VEP, naming both', async () => {
     route([piece('7', [140453136, 140453136], [140753336, 140753336])]);

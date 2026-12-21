@@ -647,7 +647,6 @@ describe('EnsemblService', () => {
       it.each([
         ['an unprefixed name /map refuses', 'foo', CHR7_REFUSED],
         ['the bare prefix', 'chr', CHR7_REFUSED],
-        ['a prefixed name refused for another reason', 'chr7', { error: 'Something else broke' }],
       ])('fails %s after one request', async (_label, name, body) => {
         mockFetch.mockResolvedValue(jsonResponse(body, 400));
         await expect(map(name, 1, 2)).rejects.toMatchObject({
@@ -1268,6 +1267,141 @@ describe('EnsemblService', () => {
 
     const lookup = () =>
       getEnsemblService().lookupGeneById('ENSG00000139618', false, createMockContext());
+
+    it('leaves an unrelated VEP 400 alone even when it mentions --assembly', async () => {
+      const error = 'No assembly version specified, use --assembly [version]';
+      mockFetch.mockResolvedValue(jsonResponse({ error }, 400));
+      const result = await runToolContract(ensemblPredictVariant, { variant: 'rs334' });
+      expect(errorOf(result)).toMatchObject({ code: -32007, message: error });
+      expect(errorOf(result).data?.reason).toBeUndefined();
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    const mismatch =
+      'ERROR: Assembly version specified by --assembly (GRCh38) and assembly version in coord_system table (GRCz11) do not match';
+    const assemblyInfo = {
+      default_coord_system_version: 'GRCh38',
+      coord_system_versions: ['GRCh37', 'GRCh38'],
+      top_level_region: [{ name: 'MT' }],
+    };
+
+    function expectUnavailable(result: ToolResult, reason: string, status: number) {
+      const hint = 'Retry the same request in a minute or two.';
+      expect(errorOf(result)).toMatchObject({
+        code: -32000,
+        data: { reason, status, retryAttempts: 4, recovery: { hint } },
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain(`(reason ${reason})`);
+      expect(text).toContain(hint);
+    }
+
+    it.each([
+      [ensemblPredictVariant, { variant: 'M:g.3243_3244insC' }, '/M?synonyms=1', 404],
+      [ensemblQueryRegion, { region: 'homo_sapiens:M:1-20' }, '/M?synonyms=1', 400],
+      [ensemblGetSequence, { species: 'homo_sapiens', id: 'M:1-20' }, '/M?synonyms=1', 400],
+      [ensemblPredictVariant, { variant: '7:10-10/T', assembly: 'GRCh37' }, '', 400],
+      [ensemblQueryRegion, { region: 'homo_sapiens:7:1-20', assembly: 'GRCh37' }, '', 404],
+      [ensemblGetSequence, { species: 'homo_sapiens', id: '7:1-20', assembly: 'GRCh37' }, '', 404],
+    ] as const)(
+      'stops at a failed assembly check without caching it %#',
+      async (def, args, path, status) => {
+        const error = status === 404 ? 'page not found' : 'gateway fault';
+        mockFetch.mockResolvedValue(jsonResponse({ error }, status));
+        const { value } = await settle(runTool(def, args));
+        expectUnavailable(value!, 'assembly_check_failed', status);
+        expect(mockFetch.mock.calls.map(([url]) => url)).toEqual(
+          Array(4).fill(`https://rest.ensembl.org/info/assembly/homo_sapiens${path}`),
+        );
+        mockFetch.mockResolvedValueOnce(jsonResponse(assemblyInfo));
+        mockFetch.mockResolvedValueOnce(
+          jsonResponse({ synonyms: [{ name: 'MT' }], length: 16569 }),
+        );
+        const service = getEnsemblService();
+        const ctx = createMockContext();
+        expect(await service.getAssemblyNames('homo_sapiens', ctx)).toMatchObject({
+          defaultName: 'GRCh38',
+        });
+        expect(await service.checkMitochondrionAlias('homo_sapiens', 'M', ctx)).toEqual({
+          resolves: true,
+        });
+        expect(mockFetch).toHaveBeenCalledTimes(6);
+      },
+    );
+
+    it.each([
+      [400, 'Something else broke'],
+      [404, 'page not found'],
+    ])(
+      'retries a failed required map on HTTP %i without stripping chr or reaching VEP',
+      async (status, error) => {
+        mockFetch
+          .mockResolvedValueOnce(jsonResponse(assemblyInfo))
+          .mockResolvedValueOnce(jsonResponse({ length: 1000 }))
+          .mockResolvedValue(jsonResponse({ error }, status));
+        const { value } = await settle(
+          runToolContract(ensemblPredictVariant, {
+            variant: 'chr7:10-10/T',
+            assembly: 'GRCh37',
+          }),
+        );
+        expectUnavailable(value!, 'assembly_check_failed', status);
+        expect(mockFetch.mock.calls.slice(2).map(([url]) => url)).toEqual(
+          Array(4).fill('https://rest.ensembl.org/map/homo_sapiens/GRCh37/chr7%3A10..10/GRCh38'),
+        );
+      },
+    );
+
+    it.each(['5:934396-934396/T', 'rs334', 'MT:g.100_101insA'])(
+      'reports a VEP assembly mismatch for %s without blaming the caller',
+      async (variant) => {
+        const error =
+          variant === 'rs334'
+            ? mismatch
+            : `${mismatch.replace('GRCh38', 'GRCm39')}\n\n You can use --offline at /src/VEP.pm line 133.`;
+        mockFetch.mockImplementation(async (url: string) =>
+          url.includes('/vep/') ? jsonResponse({ error }, 400) : jsonResponse({ length: 1000000 }),
+        );
+        const { value } = await settle(runToolContract(ensemblPredictVariant, { variant }));
+        expectUnavailable(value!, 'vep_assembly_mismatch', 400);
+        expect(JSON.stringify(value)).not.toContain('--assembly');
+        expect(mockFetch.mock.calls.filter(([url]) => url.includes('/vep/'))).toHaveLength(4);
+      },
+    );
+
+    it('recovers after repeated VEP assembly mismatches', async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ error: mismatch }, 400))
+        .mockResolvedValueOnce(jsonResponse({ error: mismatch }, 400))
+        .mockResolvedValueOnce(jsonResponse([]));
+      const { value } = await settle(
+        getEnsemblService().predictVariantId('rs334', 'human', createMockContext()),
+      );
+      expect(value).toEqual([]);
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('cancels VEP during backoff after an assembly mismatch', async () => {
+      mockFetch.mockResolvedValue(jsonResponse({ error: mismatch }, 400));
+      const caller = new AbortController();
+      const ctx = createMockContext({ signal: caller.signal });
+      const { state, done } = track(getEnsemblService().predictVariantId('rs334', 'human', ctx));
+      await vi.advanceTimersByTimeAsync(500);
+      caller.abort();
+      await vi.runAllTimersAsync();
+      await done;
+      expect(state.error).toBe(caller.signal.reason);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([200, 403, 500])('preserves the assembly fallback on HTTP %i', async (status) => {
+      mockFetch.mockResolvedValue(jsonResponse({ error: 'gateway fault' }, status));
+      const { error } = await settle(
+        getEnsemblService().getAssemblyNames('human', createMockContext()),
+      );
+      expect(error).toMatchObject({ code: status === 500 ? -32000 : -32007 });
+      expect((error as McpError).data?.reason).toBeUndefined();
+    });
 
     it.each(OUTAGE_ENVELOPES)(
       'maps a database-outage envelope to a retried ServiceUnavailable that omits the upstream text: %#',

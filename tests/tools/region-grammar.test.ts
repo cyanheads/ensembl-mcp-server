@@ -323,6 +323,36 @@ describe('assembly names (issue #100)', () => {
     },
   );
 
+  it.each([
+    ['MM10', '12', 'other', 'GRCm38'],
+    ['mm10', 'MT', 'other', 'GRCm38'],
+    ['mM39', '12', 'default', 'GRCm39'],
+    ['mm39', 'MT', 'default', 'GRCm39'],
+  ])('reads %s on mouse chromosome %s', (alias, chr, kind, name) => {
+    expect(resolveAssembly(alias, MOUSE, 'mus_musculus', chr)).toEqual({
+      kind,
+      name,
+      notice: UCSC(alias, name),
+    });
+  });
+
+  it('only suggests mouse aliases for listed assemblies', () => {
+    const only39 = { defaultName: 'GRCm39', versions: ['GRCm39'] };
+    expect(resolveAssembly('mm10', only39, 'mus_musculus', '12')).toEqual({
+      kind: 'invalid',
+      message:
+        'Assembly "mm10" is not one Ensembl serves mus_musculus coordinates on. Name one of GRCm39 (the default), or mm39 for GRCm39; a patch suffix such as .p13 is dropped.',
+    });
+  });
+
+  it.each(['mm10', 'mm39'])('does not suggest or accept %s for human', (alias) => {
+    const choice = resolveAssembly(alias, HUMAN, 'homo_sapiens', '1');
+    expect(choice).toEqual({
+      kind: 'invalid',
+      message: `Assembly "${alias}" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38; a patch suffix such as .p13 is dropped.`,
+    });
+  });
+
   it('reads hg19 with a chromosome that only starts like the mitochondrion', () => {
     expect(resolveAssembly('hg19', HUMAN, 'homo_sapiens', 'MTX')).toMatchObject({
       kind: 'other',
@@ -347,7 +377,7 @@ describe('assembly names (issue #100)', () => {
       'hg19',
       MOUSE,
       'mus_musculus',
-      'Assembly "hg19" is not one Ensembl serves mus_musculus coordinates on. Name one of GRCm39 (the default), GRCm38, NCBIM37; a patch suffix such as .p13 is dropped.',
+      'Assembly "hg19" is not one Ensembl serves mus_musculus coordinates on. Name one of GRCm39 (the default), GRCm38, NCBIM37, or mm10 for GRCm38 and mm39 for GRCm39; a patch suffix such as .p13 is dropped.',
     ],
     [
       'GRCh39.p1',

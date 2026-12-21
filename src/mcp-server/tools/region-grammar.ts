@@ -284,13 +284,19 @@ export function mitochondrionRecovery(
 }
 
 /**
- * UCSC names of human assemblies, which Ensembl does not list, and the coordinate system
+ * UCSC assembly aliases, which Ensembl does not list, and the coordinate system
  * version each names. Read only for a species that lists that version.
  */
 const UCSC_ASSEMBLIES: ReadonlyMap<string, string> = new Map([
   ['hg19', 'GRCh37'],
   ['hg38', 'GRCh38'],
+  ['mm10', 'GRCm38'],
+  ['mm39', 'GRCm39'],
 ]);
+
+/** Name resolution and its one chromosome-specific exception, shared by the region inputs. */
+export const ASSEMBLY_NAMES =
+  'Use any assembly Ensembl lists for the species, in any letter case (human: GRCh38, GRCh37, NCBI36, NCBI35, NCBI34; mouse: GRCm39, GRCm38, NCBIM37). When the corresponding assembly is listed, hg19 and hg38 read as GRCh37 and GRCh38, mm10 and mm39 as GRCm38 and GRCm39. A patch suffix (GRCh37.p13) is dropped. Any other name fails as invalid_assembly, as does hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.';
 
 /**
  * Spellings of the mitochondrion, lowercased. hg19's chrM (NC_001807, 16,571 bp) is not
@@ -314,7 +320,7 @@ export type AssemblyChoice =
 
 /**
  * Reads a requested assembly name against the names Ensembl lists for a species: a
- * case-insensitive match, spelled as listed; then hg19/hg38 as GRCh37/GRCh38 and a dropped
+ * case-insensitive match, spelled as listed; then a UCSC alias and a dropped
  * patch suffix, each with a notice. hg19 with the mitochondrion as `chromosome` is refused,
  * and so is any other name, listing the accepted ones.
  */

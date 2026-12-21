@@ -16,13 +16,11 @@ import {
 } from '@/mcp-server/retired-id.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
+import { UNKNOWN_SPECIES } from '@/services/ensembl/error-patterns.js';
 import type { GeneRecord, OtherObject } from '@/services/ensembl/types.js';
 
 /** Ensembl's answer when `/lookup/symbol` has no gene with that current name. */
 const DIRECT_MISS = /No valid lookup found for symbol/i;
-
-/** Ensembl's answer for a species string it does not recognize. */
-const UNKNOWN_SPECIES = /Can not find internal name for species/i;
 
 const TranscriptSummarySchema = z.object({
   maneSelect: z

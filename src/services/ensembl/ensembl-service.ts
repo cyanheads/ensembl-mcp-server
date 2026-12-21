@@ -17,6 +17,7 @@ import {
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { type RetryAttempt, requestContextService, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { RETRY_HINT, UNKNOWN_SPECIES } from './error-patterns.js';
 import type {
   AliasResolution,
   AssemblyNames,
@@ -326,7 +327,7 @@ const MITOCHONDRION_NAME = /^(?:(?:chr)?(?:m|mt|mito|mtdna)|mitochondri(?:on|al)
  * decides first and the status only for messages no pattern recognizes. Input
  * errors keep Ensembl's message unchanged: the tools map them by its text.
  */
-function parseEnsemblBody<T>(status: number, text: string): T {
+function parseEnsemblBody<T>(status: number, text: string, check: RequestOptions['check']): T {
   if (/^\s*<(!DOCTYPE\s+html|html[\s>])/i.test(text)) {
     throw serviceUnavailable(
       'Ensembl API returned HTML instead of JSON — service may be degraded.',
@@ -348,6 +349,26 @@ function parseEnsemblBody<T>(status: number, text: string): T {
     typeof (parsed as EnsemblErrorEnvelope).error === 'string'
   ) {
     const msg = (parsed as EnsemblErrorEnvelope).error;
+    /**
+     * VEP's BaseRunner compares its own configuration with its database. A Perl
+     * source location can follow this diagnostic, so classify it before a generic die.
+     */
+    if (
+      check === 'vep' &&
+      msg.includes('Assembly version specified by --assembly (') &&
+      msg.includes(') and assembly version in coord_system table (') &&
+      msg.includes(') do not match')
+    ) {
+      throw serviceUnavailable(
+        'The assembly configured by Ensembl VEP disagrees with its database.',
+        {
+          status,
+          reason: 'vep_assembly_mismatch',
+          recovery: { hint: RETRY_HINT },
+        },
+        { cause: new Error(msg) },
+      );
+    }
     if (DATABASE_OUTAGE.test(msg)) {
       // Ensembl's text carries its database DSN and server paths: it rides `cause`
       // into the log, never the message or data a caller sees.
@@ -367,6 +388,28 @@ function parseEnsemblBody<T>(status: number, text: string): T {
       throw serviceUnavailable(
         'Ensembl hit an internal error answering this request.',
         { status },
+        { cause: new Error(msg) },
+      );
+    }
+    /**
+     * These reads gate the main request. Only a recognized species or region
+     * rejection establishes anything about the input, even on HTTP 400 or 404.
+     */
+    if (
+      (status === 400 || status === 404) &&
+      check !== undefined &&
+      check !== 'vep' &&
+      !UNKNOWN_SPECIES.test(msg) &&
+      !(check === 'alias' && NO_SLICE.test(msg)) &&
+      !(check === 'map' && msg.toLowerCase().includes('no slice found'))
+    ) {
+      throw serviceUnavailable(
+        'Ensembl could not complete the required assembly check.',
+        {
+          status,
+          reason: 'assembly_check_failed',
+          recovery: { hint: RETRY_HINT },
+        },
         { cause: new Error(msg) },
       );
     }
@@ -840,6 +883,7 @@ const XREF_CONCURRENCY = 4;
 
 interface RequestOptions {
   body?: unknown;
+  check?: 'assembly' | 'alias' | 'map' | 'vep';
   method?: 'GET' | 'POST';
 }
 
@@ -969,7 +1013,7 @@ export class EnsemblService {
         );
       }
 
-      return parseEnsemblBody<T>(response.status, await response.text());
+      return parseEnsemblBody<T>(response.status, await response.text(), options?.check);
     } catch (err) {
       // A deadline expiry or a caller cancellation propagates as thrown, so withRetry
       // can tell them apart; only this attempt's own timer becomes a (retryable) Timeout.
@@ -1423,6 +1467,7 @@ export class EnsemblService {
           await this.fetchWithRetry<unknown>(
             `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(name)}?${params}`,
             ctx,
+            { check: 'alias' },
           ),
         );
         resolves = (raw.synonyms ?? []).some((s) => MITOCHONDRION_NAME.test(s?.name ?? ''));
@@ -1681,11 +1726,19 @@ export class EnsemblService {
    * no default assembly or lists no top-level region is malformed (every species has both),
    * so it is used for this call but not kept.
    */
-  private async getAssemblyInfo(species: string, ctx: Context): Promise<AssemblyInfo> {
+  private async getAssemblyInfo(
+    species: string,
+    ctx: Context,
+    options?: { check: 'assembly' },
+  ): Promise<AssemblyInfo> {
     const cached = this.assemblies.get(species);
     if (cached) return cached;
     const raw = assertPlainObject(
-      await this.fetchWithRetry<unknown>(`/info/assembly/${encodeURIComponent(species)}`, ctx),
+      await this.fetchWithRetry<unknown>(
+        `/info/assembly/${encodeURIComponent(species)}`,
+        ctx,
+        options,
+      ),
       'assembly_object',
     ) as RawAssemblyInfo;
     const defaultName =
@@ -1733,7 +1786,9 @@ export class EnsemblService {
    * and is dropped, so the next call reads again.
    */
   async getAssemblyNames(species: string, ctx: Context): Promise<AssemblyNames> {
-    const { defaultName, versions } = await this.getAssemblyInfo(species, ctx);
+    const { defaultName, versions } = await this.getAssemblyInfo(species, ctx, {
+      check: 'assembly',
+    });
     if (!defaultName || versions.length === 0) {
       this.assemblies.delete(species);
       throw unexpectedShape('assembly_object');
@@ -1789,15 +1844,21 @@ export class EnsemblService {
         request((path) => this.fetchJson<unknown>(path, ctx, undefined, attempt)),
       );
     }
-    return request((path) => this.fetchWithRetry<unknown>(path, ctx));
+    return request((path) => this.fetchWithRetry<unknown>(path, ctx, { check: 'map' }));
   }
 
   // --- VEP ---
 
-  async predictVariantHgvs(notation: string, species: string, ctx: Context): Promise<VepRecord[]> {
-    const path = `/vep/${encodeURIComponent(species)}/hgvs/${encodeURIComponent(notation)}?hgvs=1&canonical=1&mane=1`;
-    const raw = assertArray<RawVepRecord>(await this.fetchWithRetry<unknown>(path, ctx));
+  private async fetchVep(species: string, route: string, ctx: Context): Promise<VepRecord[]> {
+    const path = `/vep/${encodeURIComponent(species)}/${route}?hgvs=1&canonical=1&mane=1`;
+    const raw = assertArray<RawVepRecord>(
+      await this.fetchWithRetry<unknown>(path, ctx, { check: 'vep' }),
+    );
     return raw.map(normalizeVep);
+  }
+
+  async predictVariantHgvs(notation: string, species: string, ctx: Context): Promise<VepRecord[]> {
+    return await this.fetchVep(species, `hgvs/${encodeURIComponent(notation)}`, ctx);
   }
 
   async predictVariantRegion(
@@ -1810,15 +1871,11 @@ export class EnsemblService {
     ctx: Context,
   ): Promise<VepRecord[]> {
     const regionAllele = `${encodeURIComponent(`${chr}:${start}:${end}:${strand}`)}/${encodeURIComponent(allele)}`;
-    const path = `/vep/${encodeURIComponent(species)}/region/${regionAllele}?hgvs=1&canonical=1&mane=1`;
-    const raw = assertArray<RawVepRecord>(await this.fetchWithRetry<unknown>(path, ctx));
-    return raw.map(normalizeVep);
+    return await this.fetchVep(species, `region/${regionAllele}`, ctx);
   }
 
   async predictVariantId(id: string, species: string, ctx: Context): Promise<VepRecord[]> {
-    const path = `/vep/${encodeURIComponent(species)}/id/${encodeURIComponent(id)}?hgvs=1&canonical=1&mane=1`;
-    const raw = assertArray<RawVepRecord>(await this.fetchWithRetry<unknown>(path, ctx));
-    return raw.map(normalizeVep);
+    return await this.fetchVep(species, `id/${encodeURIComponent(id)}`, ctx);
   }
 
   // --- Homology ---

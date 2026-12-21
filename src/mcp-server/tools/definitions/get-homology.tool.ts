@@ -10,12 +10,10 @@ import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retir
 import { pageOf, pastEndNotice } from '@/mcp-server/tools/paging.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
+import { UNKNOWN_SPECIES } from '@/services/ensembl/error-patterns.js';
 import type { HomologyEntry, HomologyResult } from '@/services/ensembl/types.js';
 
 const HOMOLOGY_TYPES = ['orthologues', 'paralogues', 'all'] as const;
-
-/** Ensembl's rejection of a source or target species it does not know. */
-const UNKNOWN_SPECIES = /can not find internal name for species/i;
 
 /**
  * The types Ensembl assigns to paralogues, genes related by duplication. Homoeologues

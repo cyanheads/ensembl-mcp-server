@@ -1,6 +1,6 @@
 # ensembl-mcp-server - Directory Structure
 
-Generated on: 2026-12-18 13:55:30
+Generated on: 2026-12-21 01:29:03
 
 ```text
 ensembl-mcp-server/
@@ -173,6 +173,7 @@ ensembl-mcp-server/
 │   ├── services/
 │   │   └── ensembl/
 │   │       ├── ensembl-service.ts
+│   │       ├── error-patterns.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -184,6 +185,7 @@ ensembl-mcp-server/
 │   ├── helpers/
 │   │   ├── archive-entries.ts
 │   │   ├── external-dbs.ts
+│   │   ├── mouse-assembly.ts
 │   │   └── read-markdown.ts
 │   ├── prompts/
 │   │   └── gene-dossier.prompt.test.ts
