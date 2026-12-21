@@ -104,9 +104,9 @@
     "@types/node": "^26.6.12",
     "depcheck": "^1.4.7",
     "ignore": "^7.0.18",
-    "markdown-it": "^15.1.0",
+    "markdown-it": "^15.1.1",
     "tsc-alias": "^1.9.12",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
   "trustedDependencies": ["@socketsecurity/bun-security-scanner"]
