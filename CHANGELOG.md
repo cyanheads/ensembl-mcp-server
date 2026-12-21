@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.6](changelog/0.7.x/0.7.6.md) — 2026-12-20
+
+Region tools accept UCSC mouse assemblies and retry failed Ensembl checks.
+
 ## [0.7.5](changelog/0.7.x/0.7.5.md) — 2026-12-18
 
 Region tools and variant prediction accept an assembly (GRCh37 and others), retired stable IDs name the release and replacements, sequences take repeat and feature masks, and VEP consequences and paralogue rows are ordered so the primary transcripts and closest paralogues come first.
