@@ -274,7 +274,7 @@ describe('ensemblQueryRegion', () => {
 
   describe('blank required identifiers (issue #22)', () => {
     it.each([
-      ['species', { species: '', region: '1:1-1000' }],
+      ['species', { species: '\t', region: '1:1-1000' }],
       ['species', { species: '   ', region: '1:1-1000' }],
       ['region', { species: 'homo_sapiens', region: '' }],
       ['region', { species: 'homo_sapiens', region: ' \t ' }],

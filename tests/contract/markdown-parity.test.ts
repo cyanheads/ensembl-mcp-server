@@ -201,6 +201,7 @@ const cases = [
     'variant',
     () =>
       ensemblPredictVariant.format!({
+        querySpecies: marker,
         totalCount: 1,
         results: [
           {
@@ -254,7 +255,7 @@ const occurrences = {
   region: 19,
   homology: 9,
   xrefs: 14,
-  variant: 24,
+  variant: 25,
 };
 
 describe('CommonMark result parity', () => {
@@ -359,7 +360,7 @@ describe('CommonMark result parity', () => {
     const text = readMarkdownText(
       result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'),
     );
-    expect(text.split('A\n- B').length - 1).toBe(2);
+    expect(text.split(id).length - 1).toBe(2);
     expect(text).not.toContain('A\\');
   });
 });

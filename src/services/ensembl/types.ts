@@ -7,25 +7,11 @@ import type { McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // --- Raw upstream types (fields optional unless guaranteed present) ---
 
-export type RawGeneRecord = {
-  id: string;
+export type RawGeneRecord = RawTranscriptRecord & {
   canonical_transcript?: string;
-  Parent?: string;
-  display_name?: string;
   description?: string;
-  biotype?: string;
-  species?: string;
-  seq_region_name?: string;
-  start?: number;
-  end?: number;
-  strand?: number;
-  assembly_name?: string;
   Transcript?: RawTranscriptSummary[];
-  is_canonical?: number;
-  version?: number | null;
-  object_type?: string;
   logic_name?: string;
-  db_type?: string;
   source?: string;
 };
 
@@ -44,24 +30,16 @@ export type RawTranscriptSummary = {
   version?: number | null;
 };
 
-export type RawTranscriptRecord = {
-  id: string;
-  display_name?: string;
-  biotype?: string;
-  is_canonical?: number;
-  start?: number;
-  end?: number;
-  strand?: number;
-  length?: number;
-  Parent?: string;
+type RawTranscriptPart = { id: string; version?: number | null; start: number; end: number };
+
+export type RawTranscriptRecord = RawTranscriptSummary & {
   species?: string;
   seq_region_name?: string;
   assembly_name?: string;
-  Exon?: Array<{ id: string; start: number; end: number; strand: number }>;
-  object_type?: string;
+  Exon?: (RawTranscriptPart & { strand: number })[];
+  Translation?: RawTranscriptPart & { length: number };
   db_type?: string;
   source?: string;
-  version?: number | null;
 };
 
 /**
@@ -162,60 +140,6 @@ export type RawRegionInfo = {
   synonyms?: Array<{ dbname?: string; name?: string }>;
 };
 
-export type RawVepTranscriptConsequence = {
-  variant_allele?: string;
-  canonical?: number;
-  mane_select?: string;
-  sift_prediction?: string;
-  sift_score?: number;
-  polyphen_prediction?: string;
-  polyphen_score?: number;
-  transcript_id?: string;
-  gene_id?: string;
-  gene_symbol?: string;
-  consequence_terms?: string[];
-  impact?: string;
-  biotype?: string;
-  strand?: number;
-  amino_acids?: string;
-  codons?: string;
-  hgvsc?: string;
-  hgvsp?: string;
-  protein_id?: string;
-  sift?: { prediction: string; score: number };
-  polyphen?: { prediction: string; score: number };
-};
-
-export type RawColocatedVariant = {
-  clin_sig?: string[];
-  clin_sig_allele?: string;
-  clin_sig_ref_allele?: string;
-  id?: string;
-  allele_string?: string;
-  /** Strand `allele_string` and the `clin_sig_allele` keys read on, independent of the record's. */
-  strand?: number;
-  clinical_significance?: string[];
-  /** ClinVar somatic classifications at the position, `;`-joined; repeated on every colocated row there. */
-  clinvar_somatic_classification?: string;
-  /** `{ allele: { population: frequency } }`, allele keys on the VEP record's strand. */
-  frequencies?: Record<string, unknown>;
-  pubmed?: number[];
-  somatic?: number;
-};
-
-export type RawVepRecord = {
-  input?: string;
-  allele_string?: string;
-  start?: number;
-  end?: number;
-  strand?: number;
-  seq_region_name?: string;
-  assembly_name?: string;
-  most_severe_consequence?: string;
-  transcript_consequences?: RawVepTranscriptConsequence[];
-  colocated_variants?: RawColocatedVariant[];
-};
-
 export type RawHomologyEntry = {
   id: string;
   species?: string;
@@ -258,6 +182,15 @@ export type RawXrefSymbolEntry = {
   type?: string;
 };
 
+/** Species catalogs available through Ensembl REST. */
+export const DIVISION_VALUES = [
+  'EnsemblVertebrates',
+  'EnsemblPlants',
+  'EnsemblFungi',
+  'EnsemblMetazoa',
+  'EnsemblProtists',
+] as const;
+
 export type RawSpeciesInfo = {
   name?: string;
   display_name?: string;
@@ -284,7 +217,15 @@ export type EnsemblErrorEnvelope = {
 
 // --- Normalized domain types ---
 
+type TranscriptPart = { id: string; version?: number; start: number; end: number };
+
 export type GeneRecord = {
+  isCanonical?: boolean;
+  lengthInBp?: number;
+  maneSelect?: string;
+  manePlusClinical?: string;
+  translation?: TranscriptPart & { length: number };
+  exons?: (TranscriptPart & { strand: number })[];
   id: string;
   version?: number;
   canonicalTranscript?: string;
@@ -347,6 +288,7 @@ export type TranscriptSummary = {
   id: string;
   version?: number;
   maneSelect?: string;
+  manePlusClinical?: string;
   displayName?: string;
   biotype?: string;
   isCanonical: boolean;
@@ -477,54 +419,6 @@ export type OverlapFeature = {
   source?: string;
 };
 
-export type VepConsequence = {
-  variantAllele?: string;
-  canonical?: boolean;
-  maneSelect?: string;
-  transcriptId?: string;
-  geneId?: string;
-  geneSymbol?: string;
-  consequenceTerms: string[];
-  impact?: string;
-  biotype?: string;
-  hgvsc?: string;
-  hgvsp?: string;
-  aminoAcids?: string;
-  sift?: { prediction: string; score: number };
-  polyphen?: { prediction: string; score: number };
-};
-
-export type ColocatedVariant = {
-  clinicalSignificanceByAllele?: Record<string, string[]>;
-  clinicalSignificanceReferenceAllele?: string;
-  id?: string;
-  alleleString?: string;
-  /** Strand `alleleString` and the `clinicalSignificanceByAllele` keys read on. */
-  strand?: number;
-  clinicalSignificance?: string[];
-  /** ClinVar's somatic classification at the position, as Ensembl writes it; names no allele. */
-  clinicalSignificanceSomatic?: string;
-  /** Population frequencies by allele, then population; allele keys on the VEP record's strand. */
-  frequencies?: Record<string, Record<string, number>>;
-  pubmed?: number[];
-  /** True when Ensembl marks the record somatic; omitted otherwise. */
-  somatic?: boolean;
-};
-
-export type VepRecord = {
-  alleleString?: string;
-  /** Strand `alleleString` and every consequence's `variantAllele` read on. */
-  strand?: number;
-  input?: string;
-  chromosome?: string;
-  start?: number;
-  end?: number;
-  assemblyName?: string;
-  mostSevereConsequence?: string;
-  transcriptConsequences: VepConsequence[];
-  colocatedVariants: ColocatedVariant[];
-};
-
 export type HomologyEntry = {
   targetId: string;
   targetProteinId?: string;
@@ -544,6 +438,10 @@ export type HomologyEntry = {
  * caller queried by symbol.
  */
 export type HomologyResult = {
+  correctedSpecies?: string;
+  targetNotices?: string[];
+  comparedSpecies?: string[];
+  panTargets?: string[];
   homologs: HomologyEntry[];
   resolvedQueryId?: string;
   /**
@@ -567,6 +465,8 @@ export type XrefEntry = {
   infoType?: string;
   infoText?: string;
   linkageTypes?: string[];
+  synonyms?: string[];
+  occurrenceCount?: number;
 };
 
 /** One row of `/info/external_dbs/:species`. */

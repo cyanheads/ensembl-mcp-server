@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { normalizeVariant } from '@/mcp-server/tools/normalize-punctuation.js';
 import {
   ASSEMBLY_NAMES,
   isMitochondrionAlias,
@@ -14,9 +15,14 @@ import {
   resolveAssembly,
 } from '@/mcp-server/tools/region-grammar.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
+import {
+  parseVariantCoordinates,
+  verifyVariantCoordinates,
+} from '@/mcp-server/tools/variant-coordinates.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import { RETRY_HINT, UNKNOWN_SPECIES } from '@/services/ensembl/error-patterns.js';
-import type { MappedSegment, VepConsequence, VepRecord } from '@/services/ensembl/types.js';
+import type { VepConsequence, VepRecord } from '@/services/ensembl/normalize-vep.js';
+import type { MappedSegment } from '@/services/ensembl/types.js';
 
 const COMPLEMENT = { A: 'T', C: 'G', G: 'C', T: 'A' } as const;
 
@@ -38,30 +44,29 @@ const RS_ID = /^rs\d+$/i;
 const ASCII_LETTERS = /^[A-Z]*$/i;
 const ELEVEN_DIGITS = /^\d{11}$/;
 
-interface VersionedEnsemblId {
+interface EnsemblReference {
   /** `'T'` for transcript (`hgvsc`), `'P'` for protein (`hgvsp`). */
   kind: 'T' | 'P';
-  /** Full versioned reference before `:` as written (e.g. `ENST00000380152.7`). */
+  /** Full reference before `:` as written (e.g. `ENST00000380152.7`). */
   ref: string;
   /** Uppercase unversioned stable ID (e.g. `ENST00000380152`). */
   stableIdUpper: string;
   /** Version digits after `.` (e.g. `7`). */
-  version: string;
+  version: string | undefined;
 }
 
 /**
- * Parses a leading versioned Ensembl transcript or protein stable ID from an HGVS string
- * (`ENS[A-Z]*[TP]\d{11}\.\d+:`, case-insensitive) in linear time with no backtracking.
+ * Parses an Ensembl transcript or protein HGVS reference, with or without a version.
  */
-function parseVersionedEnsemblId(hgvs: string): VersionedEnsemblId | undefined {
+function parseEnsemblReference(hgvs: string): EnsemblReference | undefined {
   const colon = hgvs.indexOf(':');
   if (colon <= 0) return undefined;
   const ref = hgvs.slice(0, colon);
   const dot = ref.lastIndexOf('.');
-  if (dot < 15 || dot === ref.length - 1) return undefined;
-  const version = ref.slice(dot + 1);
-  if (!DIGITS.test(version)) return undefined;
-  const stableId = ref.slice(0, dot);
+  const version = dot < 0 ? undefined : ref.slice(dot + 1);
+  if (version !== undefined && !DIGITS.test(version)) return undefined;
+  const stableId = dot < 0 ? ref : ref.slice(0, dot);
+  if (stableId.length < 15) return undefined;
   if (stableId.slice(0, 3).toUpperCase() !== 'ENS') return undefined;
   const kind = stableId.charAt(stableId.length - 12).toUpperCase();
   if (kind !== 'T' && kind !== 'P') return undefined;
@@ -187,13 +192,13 @@ const IMPACT_RANK = new Map([
 const UNRANKED_IMPACT = IMPACT_RANK.size;
 
 /**
- * Comparator for a record's consequences: MANE Select first, then Ensembl canonical (the
- * precedence VEP's own `--pick` gives them), then impact. Used with a stable sort, so rows
- * tied on all three keep Ensembl's order (transcript ID, alleles interleaved).
+ * Keep MANE Select and Plus Clinical ahead of other canonical transcripts.
+ * Stable sorting preserves VEP's order for alleles tied on every criterion.
  */
 function byPrimaryTranscript(a: VepConsequence, b: VepConsequence): number {
   return (
     Number(a.maneSelect === undefined) - Number(b.maneSelect === undefined) ||
+    Number(a.manePlusClinical === undefined) - Number(b.manePlusClinical === undefined) ||
     Number(a.canonical !== true) - Number(b.canonical !== true) ||
     (IMPACT_RANK.get(a.impact ?? '') ?? UNRANKED_IMPACT) -
       (IMPACT_RANK.get(b.impact ?? '') ?? UNRANKED_IMPACT)
@@ -261,6 +266,10 @@ const TranscriptConsequenceSchema = z.object({
     .string()
     .optional()
     .describe('MANE Select RefSeq transcript accession, when supplied.'),
+  manePlusClinical: z
+    .string()
+    .optional()
+    .describe('MANE Plus Clinical RefSeq transcript accession, when supplied.'),
   transcriptId: z
     .string()
     .optional()
@@ -315,6 +324,12 @@ const TranscriptConsequenceSchema = z.object({
 });
 
 const ColocatedVariantSchema = z.object({
+  synonyms: z
+    .record(z.string(), z.array(z.string()))
+    .optional()
+    .describe(
+      'Identifiers by source for the whole colocated record across alleles. ClinVar VCV accessions precede RCV accessions.',
+    ),
   id: z
     .string()
     .optional()
@@ -362,7 +377,7 @@ const ColocatedVariantSchema = z.object({
     )
     .optional()
     .describe(
-      "Population allele frequencies keyed by allele, then population (af and afr, amr, eas, eur, sas from 1000 Genomes; gnomade… from gnomAD exomes; gnomadg… from gnomAD genomes). Allele keys read on the VEP record's strand, the spelling variantAllele uses, not this colocated record's strand: match them to variantAllele as written. Ensembl reports only the alleles VEP evaluated (the submitted alternate allele, or every dbSNP alternate for rsID input), so a missing allele or population means no frequency was reported, never 0. Omitted when none was reported.",
+      "Population allele frequencies keyed by allele, then population (af and afr, amr, eas, eur, sas from 1000 Genomes; gnomade… from gnomAD exomes; gnomadg… from gnomAD genomes). Allele keys read on the VEP record's strand, the spelling variantAllele uses, not this colocated record's strand: match them to variantAllele as written. Ensembl reports only the alleles VEP evaluated (the submitted alternate allele, or every dbSNP alternate for identifier input), so a missing allele or population means no frequency was reported, never 0. Omitted when none was reported.",
     ),
   somatic: z
     .boolean()
@@ -384,7 +399,69 @@ const ColocatedVariantSchema = z.object({
     ),
 });
 
+const featureFields = {
+  variantAllele: z.string().optional().describe('Affected allele on the VEP record strand.'),
+  impact: z.string().optional().describe('VEP impact level.'),
+  consequenceTerms: z
+    .array(z.string())
+    .optional()
+    .describe('Sequence Ontology terms for this allele and feature.'),
+};
 const VepResultSchema = z.object({
+  positionOnly: z
+    .boolean()
+    .optional()
+    .describe('True when Ensembl supplies a location without the alleles needed for prediction.'),
+  vcfStrings: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'VCF-style chromosome-position-REF-ALT strings on the served assembly (GRCh38 by default for human), forward strand.',
+    ),
+  regulatoryConsequences: z
+    .array(
+      z
+        .object({
+          ...featureFields,
+          regulatoryFeatureId: z
+            .string()
+            .optional()
+            .describe(
+              'Ensembl regulatory feature ID. For bounds use ensembl_query_region with feature ["regulatory"].',
+            ),
+          biotype: z.string().optional().describe('Regulatory feature type, such as enhancer.'),
+        })
+        .describe('One affected regulatory feature.'),
+    )
+    .optional()
+    .describe('Regulatory feature consequences in VEP order.'),
+  regulatoryConsequencesTotal: z
+    .number()
+    .optional()
+    .describe('Regulatory rows before the per-record limit.'),
+  motifConsequences: z
+    .array(
+      z
+        .object({
+          ...featureFields,
+          motifFeatureId: z.string().optional().describe('Ensembl motif feature ID.'),
+          motifName: z.string().optional().describe('Motif name.'),
+          transcriptionFactors: z
+            .array(z.string())
+            .optional()
+            .describe('Transcription factors associated with this motif.'),
+          motifPosition: z.number().optional().describe('Position within the motif.'),
+          highInformationPosition: z
+            .boolean()
+            .optional()
+            .describe('Whether VEP flags a high-information position. Omitted when unknown.'),
+          motifScoreChange: z.number().optional().describe('Change in motif score.'),
+        })
+        .describe('One affected motif.'),
+    )
+    .optional()
+    .describe('Motif consequences in VEP order.'),
+  motifConsequencesTotal: z.number().optional().describe('Motif rows before the per-record limit.'),
   alleleString: z
     .string()
     .optional()
@@ -411,8 +488,7 @@ const VepResultSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Most severe Sequence Ontology consequence term across all transcripts ' +
-        '(e.g. stop_gained, missense_variant, synonymous_variant).',
+      'Most severe Sequence Ontology consequence across all affected features, including regulatory regions and motifs.',
     ),
   transcriptConsequences: z
     .array(
@@ -421,7 +497,7 @@ const VepResultSchema = z.object({
       ),
     )
     .describe(
-      'One row per transcript and allele. Ordered MANE Select (maneSelect) first, then Ensembl canonical, then by impact (HIGH, MODERATE, LOW, MODIFIER, then none), with ties in the order Ensembl sends them (transcript ID). The cap keeps the leading rows per record and can omit primary transcripts for variants with multiple alternate alleles or several overlapping genes. Compare the row count with transcriptConsequencesTotal. Set max_transcript_consequences to 0 for all rows.',
+      'One row per transcript and allele. Ordered MANE Select (maneSelect) first, then MANE Plus Clinical, then Ensembl canonical, then by impact (HIGH, MODERATE, LOW, MODIFIER, then none), with ties in the order Ensembl sends them (transcript ID). The cap keeps the leading rows per record and can omit primary transcripts for variants with multiple alternate alleles or several overlapping genes. Compare the row count with transcriptConsequencesTotal. Set max_transcript_consequences to 0 for all rows.',
     ),
   transcriptConsequencesTotal: z
     .number()
@@ -444,7 +520,7 @@ const VepResultSchema = z.object({
 export const ensemblPredictVariant = tool('ensembl_predict_variant', {
   title: 'Predict Variant Effect',
   description:
-    'Predict the functional consequences of a sequence variant using the Ensembl Variant Effect Predictor (VEP). Accepts three input formats: HGVS notation without "/" (transcript-relative, e.g. ENST00000380152.8:c.2T>A, or genomic, e.g. 13:g.32316462T>A); region+allele with a single alternate allele (chr:start-end[:strand]/allele or chr:start:end[:strand]/allele, e.g. 11:5227002-5227002:1/A or 1:65568:65568:1/T; strand defaults to 1; pass only the alternate allele, not REF/ALT, and make one call per alternate allele); and a dbSNP rsID (e.g. rs334). Returns the most severe consequence term, affected transcripts and genes, impact level (HIGH/MODERATE/LOW/MODIFIER), and any colocated known variants (dbSNP, COSMIC, HGMD) with ClinVar germline and somatic classifications, population allele frequencies, and a somatic flag. HGVS input: provide the full notation including transcript version for best results; if Ensembl annotates a different Ensembl transcript or protein version than submitted, a notice reports both versions. Region+allele input: Ensembl normalizes chromosome names and canonical vertebrate output omits the chr prefix (a chr-prefixed name is also accepted); a reverse-strand (-1) allele is reverse-complemented and sent on the forward strand; set assembly (e.g. GRCh37 or hg19) for a position on an older assembly, which is mapped to the default assembly VEP annotates. The mitochondrion is MT in vertebrates, mitochondrion_genome in Drosophila, and MtDNA in C. elegans: M and chrM in region+allele input, and a bare M in HGVS, are accepted only where Ensembl resolves them to the mitochondrion and otherwise fail as invalid_notation naming the species mitochondrion. Each record and colocated variant reports the strand its alleles read on, which can differ (transcript or protein HGVS on a reverse-strand gene reports -1); colocated frequencies keys always read on the strand of the record. Transcript consequences come MANE Select first, then Ensembl canonical, then by impact. By default the response caps transcript consequences (max_transcript_consequences) and per-variant PubMed IDs (max_pubmed_ids_per_variant) to keep large VEP results compact — well-studied variants like rs334 otherwise carry 60+ consequences and 100+ citations. Truthful totals are always reported; set a cap to 0 (or include_all_colocated_pubmed=true) to retrieve the full set.',
+    'Predict variant effects with Ensembl VEP. Provide HGVS without "/" (ENST00000380152.8:c.68_69del, 13:g.32316462T>A, BRAF:p.Val600Glu or NM_000059.4:c.68_69del), region+allele (chr:start-end[:strand]/allele or chr:start:end[:strand]/allele, one alternate only), one-based chr-pos-ref-alt or chr:pos:ref:alt (17-7674220-C-T), zero-based SPDI (NC_000017.11:7674219:C:T) or a variant identifier (rs334, ClinVar, COSMIC, HGMD, OMIM or UniProt). ClinVar, OMIM and UniProt identifiers can annotate a whole dbSNP record across alleles. COSMIC and HGMD can supply a position without alleles. For older region or chromosome REF/ALT coordinates, set assembly to map to the default before prediction. SPDI requires an exact chromosome accession on the served assembly. M and chrM in region input and bare M in HGVS must resolve to the mitochondrion. Region nucleotide alleles on strand -1 are reverse-complemented. Include the transcript version in HGVS when available. Ensembl transcript and protein HGVS references can trigger a species correction confirmed by lookup. Check querySpecies and notices for species changes and mismatches between submitted and annotated Ensembl versions. Returns the most severe consequence when known, forward VCF strings on the served assembly, transcript, regulatory and motif consequences, colocated record identifiers, clinical annotations and population frequencies. Transcript rows rank MANE Select first, then MANE Plus Clinical, canonical and impact. Compare record and colocated strands before matching alleles. A reverse-strand transcript or protein HGVS can yield strand -1. Frequency keys follow the VEP record strand. Totals cover all rows before limits. Set each limit to 0 for all rows or citations.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     variant: z
@@ -452,7 +528,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       .trim()
       .min(1)
       .describe(
-        'Variant in one of three formats: (1) HGVS notation without "/" — transcript-relative: ENST00000380152.8:c.2T>A; genomic: 13:g.32316462T>A; (2) Region+allele: chr:start-end[:strand]/allele or chr:start:end[:strand]/allele — e.g. 11:5227002-5227002:1/A, 11:5227002-5227002/A, or 1:65568:65568:1/T (strand is 1 for forward or -1 for reverse and defaults to 1 when omitted; start and end are positive integers with start <= end + 1, where start = end + 1 denotes an insertion; supply a single alternate allele after "/" — not REF/ALT — and make one call per alternate allele; a -1 allele is read on the reverse strand, reverse-complemented, and sent as its forward-strand equivalent, while "-" and structural-variant terms such as DUP pass unchanged); (3) dbSNP rsID — e.g. rs334. Ensembl normalizes chromosome names; canonical vertebrate output omits the "chr" prefix, though a chr-prefixed name is also accepted. The mitochondrion is MT in vertebrates, mitochondrion_genome in Drosophila, and MtDNA in C. elegans; M and chrM in region+allele input, and a bare M in HGVS, are accepted only where Ensembl resolves them to the mitochondrion and otherwise fail as invalid_notation.',
+        'HGVS without "/" (BRAF:p.Val600Glu, NM_000059.4:c.68_69del), a variant identifier (rs334 or VCV000013961), or region+allele (chr:start-end[:strand]/allele or chr:start:end[:strand]/allele, e.g. 11:5227002-5227002:1/A). Use positive integers with start <= end + 1. Insertions use start = end + 1. Pass only the alternate after "/", one call per alternate. Strand defaults to 1. On -1, nucleotide alleles are reverse-complemented, while "-" and structural terms such as DUP pass unchanged. Ensembl accepts a chr prefix and omits it on canonical vertebrate chromosomes. For one-based forward REF/ALT, use 17-7674220-C-T or chr17:7674220:C:T. SPDI uses a versioned chromosome accession and zero-based offset (NC_000017.11:7674219:C:T), accepts an empty deletion or insertion and a numeric deletion length. Use A/C/G/T for literal bases in REF/ALT and SPDI. REF is checked before trimming or mapping, up to 10,000,000 bases. M and chrM in region input and bare M in HGVS must resolve to the mitochondrion or fail as invalid_notation. Use MT in human and mouse, mitochondrion_genome in Drosophila and MtDNA in C. elegans. Pasted dashes, minus signs and curly apostrophes are accepted. In substitutions, → and ＞ mean >.',
       ),
     species: z
       .string()
@@ -460,10 +536,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       .min(1)
       .default('homo_sapiens')
       .describe(
-        'Species in Ensembl internal format. Default is homo_sapiens. ' +
-          'For non-human variants, set the appropriate species ' +
-          '(e.g. mus_musculus for mouse). Use ensembl_list_species with nameContains (a genus or ' +
-          'common name) to find valid values.',
+        'Species in Ensembl internal format (default homo_sapiens). Set species explicitly for non-human coordinates and variant IDs. If VEP cannot find an Ensembl transcript or protein HGVS reference, a lookup confirming a different species triggers one retry there. Use ensembl_list_species with nameContains and a genus or common name to find valid names.',
       ),
     assembly: z
       .string()
@@ -471,7 +544,14 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       .max(100)
       .optional()
       .describe(
-        `Genome assembly a region+allele position is on, for coordinates from an older reference (e.g. GRCh37 or hg19). VEP annotates the default assembly only (GRCh38 for human), so the position is first mapped there with Ensembl's assembly map: the response reports the mapped position, and notice names both. A position that maps to no single gap-free piece of the default assembly fails as unmappable_region. Omit it, or give the default, to read the position on the default assembly. ${ASSEMBLY_NAMES} Unused for HGVS (a genomic g. position included) and rsID input, which Ensembl reads on the default assembly; notice says so.`,
+        `Genome assembly for region+allele or chromosome REF/ALT, for coordinates from an older reference (e.g. GRCh37 or hg19). VEP annotates the default assembly only (GRCh38 for human), so the position is first mapped there with Ensembl's assembly map: the response reports the mapped position, and notice names both. A position that maps to no single gap-free piece of the default assembly fails as unmappable_region. Omit it, or give the default, to read the position on the default assembly. ${ASSEMBLY_NAMES} SPDI accepts only the served assembly. Unused for HGVS (a genomic g. position included) and identifier input, which Ensembl reads on the default assembly; notice says so.`,
+      ),
+    max_regulatory_consequences: z
+      .int()
+      .min(0)
+      .default(10)
+      .describe(
+        'Maximum rows per VEP record, applied independently to regulatory and motif consequences. Set to 0 for all rows of both lists.',
       ),
     max_transcript_consequences: z
       .number()
@@ -479,7 +559,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       .min(0)
       .default(10)
       .describe(
-        'Maximum transcript consequences to return per VEP record. Variants in multi-transcript genes can affect 60+ transcripts; the cap keeps the leading rows of the ordered list (MANE Select, then Ensembl canonical, then by impact). Set to 0 to return every transcript consequence uncapped. transcriptConsequencesTotal on each record always reports the true pre-cap count.',
+        'Maximum transcript consequences to return per VEP record. Variants in multi-transcript genes can affect 60+ transcripts; the cap keeps the leading rows of the ordered list (MANE Select, then MANE Plus Clinical, then Ensembl canonical, then by impact). Set to 0 to return every transcript consequence uncapped. transcriptConsequencesTotal on each record always reports the true pre-cap count.',
       ),
     max_pubmed_ids_per_variant: z
       .number()
@@ -501,6 +581,9 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       ),
   }),
   output: z.object({
+    querySpecies: z
+      .string()
+      .describe('Species used for VEP after any correction confirmed by Ensembl.'),
     results: z
       .array(
         VepResultSchema.describe(
@@ -518,7 +601,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       .string()
       .optional()
       .describe(
-        'Guidance when an assembly name was read as another (hg19 as GRCh37) or went unused for HGVS or rsID input, when a region+allele position was mapped from its assembly to the default one (both positions named), when a reverse-strand region input was sent on the forward strand, when no results are returned, when a record and its colocated variants report different strands, when an HGVS Ensembl transcript or protein version differs from the version annotated, when a region+allele range extends past the sequence region end, or when caps omitted detail.',
+        'Guidance when an Ensembl ID lookup changes the species, an identifier covers multiple alleles or only a position, an assembly name was read as another (hg19 as GRCh37) or went unused for HGVS or identifier input, when a region+allele position was mapped from its assembly to the default one (both positions named), when a reverse-strand region input was sent on the forward strand, when no results are returned, when a record and its colocated variants report different strands, when an HGVS Ensembl transcript or protein version differs from the version annotated, when a region+allele range extends past the sequence region end, or when caps omitted detail.',
       ),
     truncated: z
       .boolean()
@@ -539,16 +622,16 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     {
       reason: 'invalid_notation',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The variant notation is malformed, includes multiple slash-separated alleles or "/" in non-region input, names the mitochondrion M or chrM in region+allele input, or a bare M in HGVS, where Ensembl resolves that to another region or none, or cannot be parsed by VEP.',
+      when: 'The reference allele differs from the sequence, SPDI lacks an exact chromosome accession on the served assembly, or the variant notation is malformed, includes multiple slash-separated alleles or "/" in non-region input, names the mitochondrion M or chrM in region+allele input, or a bare M in HGVS, where Ensembl resolves that to another region or none, or cannot be parsed by VEP.',
       recovery:
-        'Provide HGVS without "/" (transcript-relative ENST…:c.POSREF>ALT or genomic CHR:g.POSREF>ALT), region+allele with a single alternate allele after "/" (chr:start-end[:strand]/allele or chr:start:end[:strand]/allele; strand defaults to 1; pass only the alternate allele, not REF/ALT, and make one call per alternate allele), or a dbSNP rsID (e.g. rs334). For mitochondrial variants, use the species mitochondrion name (MT in vertebrates, mitochondrion_genome in Drosophila, MtDNA in C. elegans) where M or chrM is rejected. Verify the transcript version matches the current Ensembl release.',
+        'Provide HGVS without "/" (transcript-relative ENST…:c.POSREF>ALT or genomic CHR:g.POSREF>ALT), region+allele with a single alternate allele after "/" (chr:start-end[:strand]/allele or chr:start:end[:strand]/allele; strand defaults to 1; pass only the alternate allele, not REF/ALT, and make one call per alternate allele), a variant identifier (e.g. rs334), one-based 17-7674220-C-T or zero-based NC_000017.11:7674219:C:T. Check REF on the input assembly. Use BRAF:p.Val600Glu or NM_000059.4:c.68_69del for gene or RefSeq HGVS. For mitochondrial variants, use the species mitochondrion name (MT in vertebrates, mitochondrion_genome in Drosophila, MtDNA in C. elegans) where M or chrM is rejected. Verify the transcript version matches the current Ensembl release.',
     },
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The variant location falls outside the sequence region bounds or any known transcript or assembly region, or the dbSNP rsID was not found for the species.',
+      when: 'The variant location falls outside the sequence region bounds or any known transcript or assembly region, or the variant identifier was not found for the species.',
       recovery:
-        'Verify the chromosome and position are within the target assembly bounds, or verify the rsID and species. Use ensembl_query_region to confirm the genomic context around the position.',
+        'Verify the chromosome and position are within the target assembly bounds, or verify the identifier and species, retaining leading zeros. Use BRAF:p.Val600Glu or NM_000059.4:c.68_69del for HGVS. Use ensembl_query_region to confirm the genomic context around the position.',
     },
     {
       reason: 'invalid_species',
@@ -562,7 +645,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     {
       reason: 'invalid_assembly',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'For region+allele input, the species has no listed assembly matching the name, even after resolving a UCSC alias (hg19/hg38 or mm10/mm39) or dropping a patch suffix. Also applies to hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.',
+      when: 'SPDI names a nondefault assembly or the species has no listed assembly matching the name, even after resolving a UCSC alias or dropping a patch suffix. Also applies to hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.',
       recovery:
         'Name an assembly the error message lists for the species (human: GRCh38, GRCh37, ' +
         'NCBI36, NCBI35, NCBI34), or omit assembly for the default. GRCh37 MT is the rCRS, so ' +
@@ -572,7 +655,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       reason: 'assembly_check_failed',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Ensembl returned an unrecognized error during a required assembly check, mitochondrial alias check, or coordinate mapping.',
+      when: 'Ensembl could not verify the reference sequence or complete a required assembly check, mitochondrial alias check, or coordinate mapping.',
       recovery: RETRY_HINT,
     },
     {
@@ -593,7 +676,13 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     },
   ],
 
-  async handler(input, ctx) {
+  async handler(input, caller) {
+    const variant = normalizeVariant(input.variant);
+    const explicit = variant.includes('/') ? undefined : parseVariantCoordinates(variant);
+    if (explicit?.kind === 'invalid') throw caller.fail('invalid_notation', explicit.detail);
+    const ctx = explicit
+      ? { ...caller, signal: AbortSignal.any([caller.signal, AbortSignal.timeout(48_000)]) }
+      : caller;
     const requestedAssembly = input.assembly || undefined;
     ctx.log.info('Predicting variant effect', {
       variant: input.variant,
@@ -602,11 +691,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     });
     const service = getEnsemblService();
 
-    /**
-     * Route by input format: region+allele (`chr:start-end[:strand]/allele` or
-     * `chr:start:end[:strand]/allele`) → /region; else a dbSNP rsID → /id; else HGVS → /hgvs.
-     */
-    const regionParse = parseRegionAllele(input.variant);
+    const regionParse = explicit ?? parseRegionAllele(variant);
 
     if (regionParse.kind === 'invalid') {
       throw ctx.fail(
@@ -642,14 +727,16 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     const notices: string[] = [];
     let boundNotice: string | undefined;
     let versionNotice: string | undefined;
+    let querySpecies = input.species;
     let results: VepRecord[];
     if (requestedAssembly && regionParse.kind !== 'valid') {
       notices.push(
-        `assembly ${requestedAssembly} was not used: it applies to region+allele input, and Ensembl reads HGVS (a genomic g. position included) and rsIDs on the default assembly of the species.`,
+        `assembly ${requestedAssembly} was not used: it applies to region+allele and chromosome REF/ALT input. Ensembl reads HGVS (a genomic g. position included) and variant identifiers on the default assembly of the species.`,
       );
     }
     if (regionParse.kind === 'valid') {
-      const { chr, start, end, strand, allele } = regionParse;
+      const { strand } = regionParse;
+      let { chr, start, end, allele } = regionParse;
 
       // An assembly other than the species' default is read on that assembly and mapped to the
       // default before VEP, which annotates the default only; the default, like an omitted
@@ -665,6 +752,11 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
         if (choice.kind === 'invalid') throw ctx.fail('invalid_assembly', choice.message);
         if (choice.notice) notices.push(choice.notice);
         if (choice.kind === 'other') {
+          if (explicit?.spdi)
+            throw ctx.fail(
+              'invalid_assembly',
+              `SPDI requires the served assembly ${names.defaultName} for ${input.species}.`,
+            );
           assembly = choice.name;
           defaultAssembly = names.defaultName;
         }
@@ -672,7 +764,9 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
 
       if (isMitochondrionAlias(chr)) await rejectUnresolvedMitochondrion(chr, assembly);
 
-      const regionInfo = await service.getRegionInfo(input.species, chr, ctx, assembly);
+      const regionInfo = explicit?.spdi
+        ? undefined
+        : await service.getRegionInfo(input.species, chr, ctx, assembly);
       if (regionInfo !== undefined) {
         const regionDesc = regionInfo.assemblyName ? `${chr} on ${regionInfo.assemblyName}` : chr;
         const formattedLength = regionInfo.length.toLocaleString('en-US');
@@ -684,6 +778,11 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
           );
         }
         if (start <= end && end > regionInfo.length) {
+          if (explicit)
+            throw ctx.fail(
+              'not_found',
+              `REF extends past the end of ${regionDesc} (length ${formattedLength} bp).`,
+            );
           boundNotice = `Variant range ${chr}:${start}-${end} extends past the end of ${regionDesc} (length ${formattedLength} bp); Ensembl pads past-the-end reference bases with N.`;
         }
       }
@@ -694,6 +793,25 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
        * its forward-strand equivalent. (POST applies -1 as documented, but answers a
        * reference-matching allele with HTTP 200 and consequence "?".)
        */
+      if (explicit) {
+        ({ chr, start, end, allele } = await verifyVariantCoordinates(
+          service,
+          ctx,
+          input.species,
+          explicit,
+          assembly,
+        ).catch((err: unknown) => {
+          ctx.signal.throwIfAborted();
+          if (!(err instanceof Error)) throw err;
+          failOnUnknownSpecies(err.message);
+          if (/no slice found|cannot request a slice/i.test(err.message))
+            throw ctx.fail(
+              explicit.spdi ? 'invalid_notation' : 'not_found',
+              `Could not resolve ${chr}:${start}-${end} on the requested reference for ${input.species}.`,
+            );
+          throw err;
+        }));
+      }
       const reverse = strand === '-1';
       let target = { chr, start, end };
       let sentAllele = reverse ? forwardAllele(allele) : allele;
@@ -770,9 +888,15 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
           }
           throw err;
         });
-    } else if (RS_ID.test(input.variant)) {
+    } else if (
+      !variant.includes(':') &&
+      !variant.includes('/') &&
+      !/\s/.test(variant) &&
+      !HGVS_PREFIX.test(variant)
+    ) {
+      const rs = RS_ID.test(variant);
       results = await service
-        .predictVariantId(input.variant, input.species, ctx)
+        .predictVariantId(variant, input.species, ctx)
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           failOnUnknownSpecies(msg);
@@ -780,7 +904,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
           if (/not found|no variant|unknown variant/i.test(msg)) {
             throw ctx.fail(
               'not_found',
-              `Variant identifier ${input.variant} not found in dbSNP for ${input.species}.`,
+              `Variant identifier ${input.variant} not found${rs ? ' in dbSNP' : ''} for ${input.species}.`,
             );
           }
           if (/invalid|unrecognized|parse|malformed/i.test(msg)) {
@@ -791,21 +915,59 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
           }
           throw err;
         });
+      if (!rs && results.length && results.some((r) => !r.positionOnly))
+        notices.push(
+          'ClinVar, OMIM and UniProt identifiers can annotate a whole dbSNP record across alternate alleles. Use region+allele for a single alternate.',
+        );
     } else {
-      if (input.variant.includes('/')) {
+      if (variant.includes('/')) {
         throw ctx.fail(
           'invalid_notation',
           `Invalid variant notation "${input.variant}": "/" is not accepted in HGVS or identifier notation because Ensembl VEP truncates requests at "/". Make one call per alternate allele; for region+allele notation (chr:start-end[:strand]/allele or chr:start:end[:strand]/allele), pass only the alternate allele after the single "/" (not REF/ALT).`,
         );
       }
-      if (BARE_M_SEQUENCE.test(input.variant)) {
-        await rejectUnresolvedMitochondrion(input.variant.slice(0, 1));
+      if (BARE_M_SEQUENCE.test(variant)) {
+        await rejectUnresolvedMitochondrion(variant.slice(0, 1));
       }
+      const submittedVersion = parseEnsemblReference(variant);
       results = await service
-        .predictVariantHgvs(input.variant, input.species, ctx)
+        .predictVariantHgvs(variant, querySpecies, ctx)
+        .catch(async (err: unknown) => {
+          ctx.signal.throwIfAborted();
+          if (!submittedVersion || !(err instanceof Error) || err.name === 'AbortError') throw err;
+          const { stableIdUpper, kind, ref } = submittedVersion;
+          const coordinate = variant.slice(ref.length + 1, ref.length + 3).toLowerCase();
+          if (!['c.', 'p.', 'r.', 'n.'].includes(coordinate)) throw err;
+          // VEP can call a missing protein a Transcript too.
+          const message = err.message.toUpperCase();
+          if (
+            !['TRANSCRIPT', 'PROTEIN', 'TRANSLATION'].some((type) =>
+              message.endsWith(`COULD NOT GET A ${type} OBJECT FOR '${stableIdUpper}'`),
+            )
+          )
+            throw err;
+          const species = await service.lookupSpeciesById(
+            stableIdUpper,
+            ctx,
+            kind === 'T' ? 'Transcript' : 'Translation',
+          );
+          if (!species || species.toLowerCase() === querySpecies.toLowerCase()) throw err;
+          notices.push(
+            `Ensembl identifies ${stableIdUpper} in ${species}, so VEP used ${species} instead of ${querySpecies}.`,
+          );
+          querySpecies = species;
+          return service.predictVariantHgvs(variant, querySpecies, ctx);
+        })
         .catch((err: unknown) => {
+          ctx.signal.throwIfAborted();
           const msg = err instanceof Error ? err.message : String(err);
           failOnUnknownSpecies(msg);
+          if (msg.includes('VEP::Runner::IN')) {
+            throw ctx.fail(
+              'invalid_notation',
+              `VEP could not read HGVS notation "${input.variant}".`,
+            );
+          }
           if (/invalid|unrecognized|parse|malformed|hgvs/i.test(msg)) {
             throw ctx.fail('invalid_notation', `Invalid HGVS notation "${input.variant}": ${msg}`);
           }
@@ -815,16 +977,15 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
           throw err;
         });
 
-      const submittedVersion = parseVersionedEnsemblId(input.variant);
-      if (submittedVersion) {
+      if (submittedVersion?.version) {
         const returnedVersions = new Set<string>();
         for (const r of results) {
           for (const tc of r.transcriptConsequences) {
             const hgvsField = submittedVersion.kind === 'T' ? tc.hgvsc : tc.hgvsp;
             if (!hgvsField) continue;
-            const returned = parseVersionedEnsemblId(hgvsField);
+            const returned = parseEnsemblReference(hgvsField);
             if (
-              returned &&
+              returned?.version &&
               returned.kind === submittedVersion.kind &&
               returned.stableIdUpper === submittedVersion.stableIdUpper &&
               returned.version !== submittedVersion.version
@@ -847,11 +1008,17 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
      * canonical rows beyond it. Keep Ensembl's order in `results` for the version notice
      * above, which scans every row.
      */
+    if (results.some((r) => r.positionOnly))
+      notices.push(
+        'A position-only record lacks public allele information. Use ensembl_query_region with feature ["variation"] for the location or provide region+allele for a prediction.',
+      );
     const capConsequences = input.max_transcript_consequences > 0;
     const capPubmed = input.max_pubmed_ids_per_variant > 0 && !input.include_all_colocated_pubmed;
     let consequencesShown = 0;
     let consequencesTotal = 0;
     let pubmedCapped = false;
+    const limit = input.max_regulatory_consequences;
+    let featuresCapped = false;
 
     const shaped = results.map((r) => {
       consequencesTotal += r.transcriptConsequences.length;
@@ -869,8 +1036,19 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
         return { ...cv, pubmed, pubmedTotal };
       });
 
+      const { regulatoryConsequences: regs, motifConsequences: motifs } = r;
+      if (limit && ((regs?.length ?? 0) > limit || (motifs?.length ?? 0) > limit))
+        featuresCapped = true;
       return {
         ...r,
+        ...(regs && {
+          regulatoryConsequencesTotal: regs.length,
+          regulatoryConsequences: limit ? regs.slice(0, limit) : regs,
+        }),
+        ...(motifs && {
+          motifConsequencesTotal: motifs.length,
+          motifConsequences: limit ? motifs.slice(0, limit) : motifs,
+        }),
         transcriptConsequences,
         transcriptConsequencesTotal: r.transcriptConsequences.length,
         colocatedVariants,
@@ -921,7 +1099,7 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     const consequencesOmitted = consequencesTotal - consequencesShown;
     if (consequencesOmitted > 0 && pubmedCapped) {
       notices.push(
-        `Showing ${consequencesShown} of ${consequencesTotal} transcript consequences; capped PubMed IDs to ${input.max_pubmed_ids_per_variant} per colocated variant. Set both max_transcript_consequences to 0 and max_pubmed_ids_per_variant to 0 (or include_all_colocated_pubmed to true) to return the full detail.`,
+        `Showing ${consequencesShown} of ${consequencesTotal} transcript consequences; capped PubMed IDs to ${input.max_pubmed_ids_per_variant} per colocated variant. Set both max_transcript_consequences to 0 and max_pubmed_ids_per_variant to 0 (or include_all_colocated_pubmed to true) to return ${featuresCapped ? 'all transcript consequences and PubMed IDs' : 'the full detail'}.`,
       );
     } else if (consequencesOmitted > 0) {
       notices.push(
@@ -933,6 +1111,10 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
       );
     }
 
+    if (featuresCapped)
+      notices.push(
+        `Regulatory and motif lists are each limited to ${limit} per record. Set max_regulatory_consequences to 0 for all regulatory and motif rows.`,
+      );
     const notice = notices.join(' ');
     if (consequencesOmitted > 0) {
       ctx.enrich.truncated({
@@ -945,13 +1127,14 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     }
     ctx.enrich.total(shaped.length);
 
-    return { results: shaped, totalCount: shaped.length };
+    return { querySpecies, results: shaped, totalCount: shaped.length };
   },
 
   format: (result) => {
     const lines: string[] = [];
 
     lines.push(`## VEP Results (${result.totalCount} record${result.totalCount !== 1 ? 's' : ''})`);
+    lines.push(`**Species:** ${escapeMarkdownInline(result.querySpecies)}`);
 
     if (result.results.length === 0) {
       lines.push('No VEP results returned for this variant.');
@@ -961,6 +1144,8 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
     for (const r of result.results) {
       lines.push(`\n${renderHeading(3, `Variant: ${r.input ?? 'unknown'}`)}`);
       if (r.alleleString) lines.push(`**Alleles:** ${escapeMarkdownInline(r.alleleString)}`);
+      if (r.positionOnly) lines.push('**Position only:** true');
+      if (r.vcfStrings) lines.push(`**VCF:** ${escapeMarkdownInline(r.vcfStrings.join(', '))}`);
       if (r.strand !== undefined) lines.push(`**Strand:** ${r.strand}`);
       if (r.chromosome && r.start != null) {
         lines.push(
@@ -980,6 +1165,11 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
           if (cv.strand !== undefined) cvAlleles.push(`strand ${cv.strand}`);
           if (cvAlleles.length > 0) cvLine += ` (${cvAlleles.join(', ')})`;
           if (cv.somatic) cvLine += ' | Somatic: true';
+          if (cv.synonyms) {
+            cvLine += ' | Synonyms across alleles';
+            for (const [source, ids] of Object.entries(cv.synonyms))
+              cvLine += ` | ${escapeMarkdownInline(source)}: ${escapeMarkdownInline(ids.join(', '))}`;
+          }
           if (cv.clinicalSignificance?.length) {
             cvLine += ` — aggregate clinical significance: ${escapeMarkdownInline(cv.clinicalSignificance.join(', '))}`;
           }
@@ -1012,6 +1202,22 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
         }
       }
 
+      for (const [label, rows, total] of [
+        ['Regulatory', r.regulatoryConsequences, r.regulatoryConsequencesTotal],
+        ['Motif', r.motifConsequences, r.motifConsequencesTotal],
+      ] as const) {
+        if (!rows) continue;
+        lines.push(
+          `\n**${label} consequences (${rows.length}${total !== undefined && total > rows.length ? ` of ${total}` : ''}):**`,
+        );
+        for (const row of rows) {
+          const fields = Object.entries(row).map(([key, value]) => {
+            const name = key.replace(/[A-Z]/g, (c) => ` ${c.toLowerCase()}`);
+            return `${name}: ${escapeMarkdownInline(Array.isArray(value) ? value.join(', ') : String(value))}`;
+          });
+          lines.push(`- ${fields.join(' | ') || 'No feature details supplied'}`);
+        }
+      }
       if (r.transcriptConsequences.length > 0) {
         const shownTc = r.transcriptConsequences.length;
         const totalTc = r.transcriptConsequencesTotal ?? shownTc;
@@ -1024,6 +1230,8 @@ export const ensemblPredictVariant = tool('ensembl_predict_variant', {
             lines.push(`**Variant allele:** ${escapeMarkdownInline(tc.variantAllele)}`);
           if (tc.canonical != null) lines.push(`**Ensembl canonical:** ${tc.canonical}`);
           if (tc.maneSelect) lines.push(`**MANE Select:** ${escapeMarkdownInline(tc.maneSelect)}`);
+          if (tc.manePlusClinical)
+            lines.push(`**MANE Plus Clinical:** ${escapeMarkdownInline(tc.manePlusClinical)}`);
           if (tc.geneId && tc.geneSymbol)
             lines.push(`**Gene ID:** ${escapeMarkdownInline(tc.geneId)}`);
           lines.push(

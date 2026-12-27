@@ -11,12 +11,14 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { ensemblGetHomology } from '@/mcp-server/tools/definitions/get-homology.tool.js';
+import { ensemblGetPhenotypes } from '@/mcp-server/tools/definitions/get-phenotypes.tool.js';
 import { ensemblGetSequence } from '@/mcp-server/tools/definitions/get-sequence.tool.js';
 import { ensemblGetXrefs } from '@/mcp-server/tools/definitions/get-xrefs.tool.js';
 import { ensemblLookupGene } from '@/mcp-server/tools/definitions/lookup-gene.tool.js';
+import { ensemblMapCoordinates } from '@/mcp-server/tools/definitions/map-coordinates.tool.js';
 import { ensemblPredictVariant } from '@/mcp-server/tools/definitions/predict-variant.tool.js';
 import { ensemblQueryRegion } from '@/mcp-server/tools/definitions/query-region.tool.js';
-import type { VepRecord } from '@/services/ensembl/types.js';
+import type { VepRecord } from '@/services/ensembl/normalize-vep.js';
 
 const mockGetXrefsById = vi.fn();
 const mockPredictVariantId = vi.fn();
@@ -138,9 +140,11 @@ describe('tool wire contract — species guidance', () => {
   // lands on a first page that may not hold the species (homo_sapiens is past it).
   const tools = [
     ensemblGetHomology,
+    ensemblGetPhenotypes,
     ensemblGetSequence,
     ensemblGetXrefs,
     ensemblLookupGene,
+    ensemblMapCoordinates,
     ensemblPredictVariant,
     ensemblQueryRegion,
   ];
@@ -173,8 +177,10 @@ describe('tool wire contract — species guidance', () => {
     );
     expect(declaring.map((def) => def.name).sort()).toEqual([
       'ensembl_get_homology',
+      'ensembl_get_phenotypes',
       'ensembl_get_sequence',
       'ensembl_lookup_gene',
+      'ensembl_map_coordinates',
       'ensembl_predict_variant',
       'ensembl_query_region',
     ]);

@@ -220,7 +220,8 @@ async function settle(run: Promise<ToolContractResult>): Promise<ToolContractRes
   const tracked = run.finally(() => {
     done = true;
   });
-  while (!done) await vi.advanceTimersByTimeAsync(250);
+  // Jump to each actual retry or deadline instead of stepping through idle fake time.
+  while (!done) await vi.advanceTimersToNextTimerAsync();
   return tracked;
 }
 

@@ -1,6 +1,6 @@
 # ensembl-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 01:29:03
+Generated on: 2026-12-27 15:51:16
 
 ```text
 ensembl-mcp-server/
@@ -139,7 +139,6 @@ ensembl-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -160,20 +159,30 @@ ensembl-mcp-server/
 │   │   ├── tools/
 │   │   │   ├── definitions/
 │   │   │   │   ├── get-homology.tool.ts
+│   │   │   │   ├── get-phenotypes.tool.ts
 │   │   │   │   ├── get-sequence.tool.ts
 │   │   │   │   ├── get-xrefs.tool.ts
 │   │   │   │   ├── list-species.tool.ts
 │   │   │   │   ├── lookup-gene.tool.ts
+│   │   │   │   ├── map-coordinates.tool.ts
 │   │   │   │   ├── predict-variant.tool.ts
 │   │   │   │   └── query-region.tool.ts
+│   │   │   ├── normalize-punctuation.ts
 │   │   │   ├── paging.ts
 │   │   │   ├── region-grammar.ts
-│   │   │   └── render-heading.ts
+│   │   │   ├── render-heading.ts
+│   │   │   ├── unknown-bases.ts
+│   │   │   ├── variant-coordinates.ts
+│   │   │   └── variation-filters.ts
 │   │   └── retired-id.ts
 │   ├── services/
 │   │   └── ensembl/
+│   │       ├── coordinate-mapping.ts
 │   │       ├── ensembl-service.ts
 │   │       ├── error-patterns.ts
+│   │       ├── homology-targets.ts
+│   │       ├── normalize-vep.ts
+│   │       ├── phenotypes.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -181,6 +190,7 @@ ensembl-mcp-server/
 │   │   └── server-config.test.ts
 │   ├── contract/
 │   │   ├── markdown-parity.test.ts
+│   │   ├── optional-fields.test.ts
 │   │   └── tool-wire-contract.test.ts
 │   ├── helpers/
 │   │   ├── archive-entries.ts
@@ -201,16 +211,22 @@ ensembl-mcp-server/
 │   │   ├── annotations.upstream.test.ts
 │   │   ├── get-homology.tool.test.ts
 │   │   ├── get-homology.upstream.test.ts
+│   │   ├── get-phenotypes.upstream.test.ts
 │   │   ├── get-sequence.tool.test.ts
 │   │   ├── get-sequence.upstream.test.ts
 │   │   ├── get-xrefs.tool.test.ts
+│   │   ├── homology-targets.upstream.test.ts
 │   │   ├── list-species.tool.test.ts
 │   │   ├── lookup-gene.tool.test.ts
 │   │   ├── lookup-gene.upstream.test.ts
+│   │   ├── map-coordinates.upstream.test.ts
 │   │   ├── predict-variant.tool.test.ts
+│   │   ├── punctuation.test.ts
 │   │   ├── query-region.tool.test.ts
 │   │   ├── query-region.upstream.test.ts
-│   │   └── region-grammar.test.ts
+│   │   ├── region-grammar.test.ts
+│   │   ├── species-correction.upstream.test.ts
+│   │   └── vep-annotations.test.ts
 │   ├── index.test.ts
 │   └── retired-id.test.ts
 ├── .dockerignore

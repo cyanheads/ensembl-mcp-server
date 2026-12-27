@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { normalizePunctuation } from '@/mcp-server/tools/normalize-punctuation.js';
 import {
   applyPageCap,
   cappedMaxResultsSchema,
@@ -31,6 +32,7 @@ import {
   zeroEndMessage,
 } from '@/mcp-server/tools/region-grammar.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
+import { bySignificance, consequenceMiss } from '@/mcp-server/tools/variation-filters.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import { RETRY_HINT, UNKNOWN_SPECIES } from '@/services/ensembl/error-patterns.js';
 import type { MappedSegment, OverlapFeature } from '@/services/ensembl/types.js';
@@ -170,7 +172,7 @@ const FeatureSchema = z.object({
 export const ensemblQueryRegion = tool('ensembl_query_region', {
   title: 'Query Genomic Region',
   description:
-    'Find genomic features overlapping a chromosomal region: genes, transcripts, variants, regulatory elements, or exons. Returns each feature with its stable ID, type, location, biotype, and name, plus the genome assembly the coordinates are on. Transcript rows add their gene (parentGeneId), canonical flag, tags such as MANE_Select, and support level; gene rows add their canonical transcript; variation rows add their alleles and source database. Useful for "what\'s in this locus?" and for seeding follow-up lookups. Region format is chr:start-end with species set (e.g. 13:32315086-32400268 for the BRCA2 locus), or species:chr:start-end (e.g. homo_sapiens:13:32315086-32400268), spanning at most 5,000,000 bases. Ensembl normalizes chromosome names and canonical vertebrate output omits the chr prefix (13, not chr13); a chr-prefixed name like chr13 is also accepted. The feature parameter defaults to gene only — requesting variation in an 85 kb region matches 44,000+ entries. Explicitly include variation, regulatory, transcript, or exon only when needed. Features come in one fixed order — by requested feature type, then start, end, ID, and parent transcript — max_results at a time (default 25); totalCount reports every match, and when more follow, nextOffset is the offset for the next page. Exon rows carry the parent transcript ID, so the same exon appears once per transcript it belongs to. For coordinates on an older assembly, set assembly (e.g. GRCh37 or hg19): features come back on that assembly, leaving out any that crosses a break between it and the default assembly anywhere along its length, and the notice names where the region lies on the default assembly, to query without assembly for every current model there.',
+    'Find genomic features overlapping a chromosomal region: genes, transcripts, variants, regulatory elements, or exons. Returns each feature with its stable ID, type, location, biotype, and name, plus the genome assembly the coordinates are on. Transcript rows add their gene (parentGeneId), canonical flag, tags such as MANE_Select, and support level; gene rows add their canonical transcript; variation rows add their alleles and source database and can be filtered by consequence and clinical_significance. Useful for "what\'s in this locus?" and for seeding follow-up lookups. Region format is chr:start-end with species set (e.g. 13:32315086-32400268 for the BRCA2 locus), or species:chr:start-end (e.g. homo_sapiens:13:32315086-32400268), spanning at most 5,000,000 bases. Ensembl normalizes chromosome names and canonical vertebrate output omits the chr prefix (13, not chr13); a chr-prefixed name like chr13 is also accepted. The feature parameter defaults to gene only — requesting variation in an 85 kb region matches 44,000+ entries. Explicitly include variation, regulatory, transcript, or exon only when needed. Features come in one fixed order — by requested feature type, then start, end, ID, and parent transcript — max_results at a time (default 25); totalCount reports every match, and when more follow, nextOffset is the offset for the next page. Exon rows carry the parent transcript ID, so the same exon appears once per transcript it belongs to. For coordinates on an older assembly, set assembly (e.g. GRCh37 or hg19): features come back on that assembly, leaving out any that crosses a break between it and the default assembly anywhere along its length, and the notice names where the region lies on the default assembly, to query without assembly for every current model there.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     species: z
@@ -191,7 +193,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
       .describe(
         'Genomic region as chr:start-end with species set (e.g. 13:32315086-32400268), or ' +
           'species:chr:start-end (e.g. homo_sapiens:13:32315086-32400268), with start at or below ' +
-          'end. Ensembl serves at most 5,000,000 bases per region; split a larger area into smaller ' +
+          'end. Pasted dashes, minus signs and curly apostrophes are accepted. Ensembl serves at most 5,000,000 bases per region; split a larger area into smaller ' +
           'windows. Ensembl normalizes chromosome names and canonical vertebrate output omits the chr ' +
           'prefix (13, not chr13); a chr-prefixed name like chr13 is also accepted. The mitochondrion ' +
           'is MT in vertebrates, mitochondrion_genome in Drosophila, and MtDNA in C. elegans; M and ' +
@@ -226,7 +228,25 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
       .string()
       .optional()
       .describe(
-        "Optional biotype filter (e.g. protein_coding, lncRNA), applied by Ensembl to gene, transcript, and exon features — an exon by its parent transcript's biotype. Variation and regulatory features carry no biotype and come back unfiltered. Case-sensitive (lncRNA, not lncrna); remove the filter to inspect every matching feature.",
+        "Optional biotype filter (e.g. protein_coding, lncRNA), applied by Ensembl to gene, transcript, and exon features — an exon by its parent transcript's biotype. Variation and regulatory features carry no biotype and ignore this filter. Case-sensitive (lncRNA, not lncrna); remove the filter to inspect every matching feature.",
+      ),
+    clinical_significance: z
+      .union([
+        z.string().describe('One clinical significance value.'),
+        z
+          .array(z.string().describe('One clinical significance value.'))
+          .describe('Match any listed value.'),
+      ])
+      .optional()
+      .describe(
+        'Keep variation rows with any of these whole clinical significance values, ignoring case and treating underscores as spaces (e.g. likely_pathogenic). Missing values never match. Blank entries are ignored. Include variation in feature to apply this filter.',
+      ),
+    consequence: z
+      .string()
+      .trim()
+      .optional()
+      .describe(
+        'One consequence term for Ensembl’s so_term filter (e.g. missense_variant). Include variation in feature. Ensembl can match a consequence other than the most severe one shown in consequenceType. Blank means no filter.',
       ),
     max_results: cappedMaxResultsSchema('features'),
     offset: z
@@ -247,7 +267,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     totalCount: z
       .number()
       .describe(
-        'Total number of features overlapping the region, before offset and max_results. Exceeds the returned features count when the list was paged.',
+        'Total number of features overlapping the region, after filtering and before offset and max_results. Exceeds the returned features count when the list was paged.',
       ),
     nextOffset: z
       .number()
@@ -276,7 +296,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
       .string()
       .optional()
       .describe(
-        'Guidance about the result set: an assembly name read as another (hg19 as GRCh37); with assembly, where the region lies on the default assembly (or that no part of it maps there, or that this could not be checked), since a model crossing a break between the two anywhere along its length is left out, and that region queried without assembly lists every current model there; empty, offset past the end, clipped region bounds, max_results clamped, more features following, biotype not applied to a requested type, large, or missing assembly.',
+        'Guidance about the result set: an assembly name read as another (hg19 as GRCh37); with assembly, where the region lies on the default assembly (or that no part of it maps there, or that this could not be checked), since a model crossing a break between the two anywhere along its length is left out, and that region queried without assembly lists every current model there; empty, offset past the end, clipped region bounds, max_results clamped, more features following, skipped or unmatched filters, large, or missing assembly.',
       ),
     truncated: z
       .boolean()
@@ -332,7 +352,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     {
       reason: 'invalid_assembly',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The species has no listed assembly matching the name, even after resolving a UCSC alias (hg19/hg38 or mm10/mm39) or dropping a patch suffix. Also applies to hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.',
+      when: 'The species has no listed assembly matching the name, even after resolving a UCSC alias or dropping a patch suffix. Also applies to hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.',
       recovery:
         'Name an assembly the error message lists for the species (human: GRCh38, GRCh37, ' +
         'NCBI36, NCBI35, NCBI34), or omit assembly for the default. GRCh37 MT is the rCRS, so ' +
@@ -349,6 +369,13 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
 
   async handler(input, ctx) {
     const biotype = input.biotype?.trim() || undefined;
+    const variation = input.feature.includes('variation');
+    const consequence = variation ? input.consequence || undefined : undefined;
+    const labels = (
+      Array.isArray(input.clinical_significance)
+        ? input.clinical_significance
+        : [input.clinical_significance ?? '']
+    ).filter((value) => value.trim());
     const requestedAssembly = input.assembly || undefined;
     ctx.log.info('Querying region', {
       species: input.species,
@@ -364,11 +391,12 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     // A species prefix names the organism the coordinates belong to, so it wins over the
     // species field, and Ensembl receives the region without it. Reversed, zero-end, and
     // non-resolving M/chrM shapes are rejected before the request; everything else is
-    // forwarded as written, including forms the grammar does not take (comma-grouped
+    // forwarded after punctuation normalization, including forms the grammar does not take (comma-grouped
     // coordinates, a start-only MT:16000), which Ensembl serves or rejects itself.
-    const parsed = parseRegion(input.region);
+    const normalized = normalizePunctuation(input.region);
+    const parsed = parseRegion(normalized);
     const species = parsed?.species ?? input.species;
-    const region = parsed?.region ?? input.region;
+    const region = parsed?.region ?? normalized;
     if (!species) {
       throw ctx.fail(
         'missing_species',
@@ -434,7 +462,15 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
           )
         : undefined;
     const overlap = service
-      .queryRegion(species, region, input.feature, biotype, ctx, assembly)
+      .queryRegion(
+        species,
+        region,
+        input.feature,
+        biotype,
+        ctx,
+        assembly,
+        ...(consequence ? [consequence] : []),
+      )
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         if (
@@ -484,7 +520,23 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
       if (!typeRank.has(type)) typeRank.set(type, i);
     }
     const rankOf = (f: OverlapFeature) => typeRank.get(f.featureType) ?? input.feature.length;
-    const ordered = features.toSorted(
+    let matches = features;
+    let filterNotice: string | undefined;
+    if (!variation && (input.consequence || labels.length)) {
+      filterNotice =
+        'Variation filters were skipped. Include variation in feature to apply clinical_significance or consequence.';
+    } else if (consequence || labels.length) {
+      if (!features.some((f) => f.featureType === 'variation')) {
+        filterNotice = consequence
+          ? consequenceMiss(consequence, await service.getConsequenceTerms(ctx))
+          : 'Ensembl returned no variation to filter by clinical_significance.';
+      } else if (labels.length) {
+        const filtered = bySignificance(features, labels);
+        matches = filtered.rows;
+        filterNotice = filtered.notice;
+      }
+    }
+    const ordered = matches.toSorted(
       (a, b) =>
         rankOf(a) - rankOf(b) ||
         a.start - b.start ||
@@ -538,18 +590,19 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     const fragments: string[] = [];
     if (assemblyNotice) fragments.push(assemblyNotice);
     if (assemblyMapping) fragments.push(assemblyMapping);
+    if (filterNotice) fragments.push(filterNotice);
     if (totalCount === 0) {
       // On another assembly an empty window can hold a model left out for a break, which the
       // mapping fragment covers; ensembl_lookup_gene reports default-assembly coordinates.
       const cause =
         biotype && filterable
           ? `The biotype filter "${biotype}" may exclude matching features. Biotypes are case-sensitive (protein_coding, lncRNA). Remove the biotype filter to inspect the region.`
-          : assembly
+          : assembly || filterNotice
             ? undefined
             : 'The region may be intergenic, or the coordinates may not cover the intended locus.';
       fragments.push(
         [
-          `No ${input.feature.join(', ')} features found in ${region} for ${species}${assembly ? ` on ${assembly}` : ''}.`,
+          `No ${input.feature.join(', ')} features found in ${region} for ${species}${assembly ? ` on ${assembly}` : ''}${variation && filterNotice ? ' with these filters' : ''}.`,
           cause,
           assembly ? undefined : 'Use ensembl_lookup_gene to confirm the locus coordinates.',
         ]
@@ -620,7 +673,7 @@ export const ensemblQueryRegion = tool('ensembl_query_region', {
     if (result.features.length === 0) {
       lines.push(
         result.totalCount === 0
-          ? 'No features found in this region.'
+          ? 'No features found for this query.'
           : `No features on this page — ${result.totalCount} features match in total.`,
       );
       return [{ type: 'text', text: lines.join('\n') }];

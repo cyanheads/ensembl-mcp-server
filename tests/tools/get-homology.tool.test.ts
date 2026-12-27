@@ -813,7 +813,7 @@ describe('ensemblGetHomology', () => {
 });
 
 describe('ensemblGetHomology blank species (issue #22)', () => {
-  it.each(['', '   '])(
+  it.each(['\t', '   '])(
     'rejects species %j as invalid_arguments before any request',
     async (species) => {
       mockGetHomologyBySymbol.mockClear();
@@ -997,9 +997,10 @@ describe('ensemblGetHomology through EnsemblService (issues #34, #37)', () => {
     const text = contentText(result);
     expect(text).toContain('Gene ID "ENSG99999999999" not found in homo_sapiens');
     expect(text).toContain('(reason not_found)');
-    // The homology request, then the archive read every stable-ID miss makes (issue #98).
+    // Check the source species before the archive (#98).
     expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
       '/homology/id/homo_sapiens/ENSG99999999999',
+      '/lookup/id/ENSG99999999999',
       '/archive/id',
     ]);
   });

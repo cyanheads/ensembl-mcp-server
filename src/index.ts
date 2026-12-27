@@ -14,10 +14,12 @@ import {
 } from './mcp-server/resources/definitions/species.resource.js';
 import { ensemblTranscriptResource } from './mcp-server/resources/definitions/transcript.resource.js';
 import { ensemblGetHomology } from './mcp-server/tools/definitions/get-homology.tool.js';
+import { ensemblGetPhenotypes } from './mcp-server/tools/definitions/get-phenotypes.tool.js';
 import { ensemblGetSequence } from './mcp-server/tools/definitions/get-sequence.tool.js';
 import { ensemblGetXrefs } from './mcp-server/tools/definitions/get-xrefs.tool.js';
 import { ensemblListSpecies } from './mcp-server/tools/definitions/list-species.tool.js';
 import { ensemblLookupGene } from './mcp-server/tools/definitions/lookup-gene.tool.js';
+import { ensemblMapCoordinates } from './mcp-server/tools/definitions/map-coordinates.tool.js';
 import { ensemblPredictVariant } from './mcp-server/tools/definitions/predict-variant.tool.js';
 import { ensemblQueryRegion } from './mcp-server/tools/definitions/query-region.tool.js';
 import { initEnsemblService } from './services/ensembl/ensembl-service.js';
@@ -48,6 +50,8 @@ await createApp({
     ensemblPredictVariant,
     ensemblGetHomology,
     ensemblGetXrefs,
+    ensemblMapCoordinates,
+    ensemblGetPhenotypes,
   ],
   resources: [
     ensemblGeneResource,
@@ -64,6 +68,8 @@ await createApp({
 Species names use Ensembl internal format: lowercase_underscore scientific names (homo_sapiens, mus_musculus).
 Discovery workflow: ensembl_list_species (nameContains finds a species by common or scientific name; results come 25 at a time) → ensembl_lookup_gene → ensembl_get_sequence / ensembl_get_xrefs / ensembl_get_homology.
 For a complete gene research workflow, use the ensembl_gene_dossier prompt.
+Use ensembl_get_phenotypes for reported trait associations with a gene or variant, or for variants in a short region.
+Use ensembl_map_coordinates to convert between assemblies or locate a transcript, coding sequence or protein span on the genome.
 For coordinates on another assembly (e.g. GRCh37 or hg19 for human, GRCm38 or mm10 for mouse), set assembly on the region inputs of ensembl_query_region, ensembl_get_sequence, and ensembl_predict_variant.
 Override the default GRCh38 endpoint by setting ENSEMBL_BASE_URL (e.g. https://grch37.rest.ensembl.org for GRCh37-era gene models and annotation).`,
   setup(core) {

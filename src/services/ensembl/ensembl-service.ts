@@ -15,9 +15,16 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { type RetryAttempt, requestContextService, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  httpErrorFromResponse,
+  type RetryAttempt,
+  requestContextService,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { RETRY_HINT, UNKNOWN_SPECIES } from './error-patterns.js';
+import { indexTargets, readTargets } from './homology-targets.js';
+import { normalizeVep, type RawVepRecord, type VepRecord } from './normalize-vep.js';
 import type {
   AliasResolution,
   AssemblyNames,
@@ -43,7 +50,6 @@ import type {
   RawSpeciesResponse,
   RawSpeciesSet,
   RawTranscriptRecord,
-  RawVepRecord,
   RawXrefEntry,
   RawXrefSymbolEntry,
   RegionInfo,
@@ -53,9 +59,9 @@ import type {
   SpeciesInfo,
   SpeciesMitochondrion,
   TranscriptRecord,
-  VepRecord,
   XrefEntry,
 } from './types.js';
+import { DIVISION_VALUES } from './types.js';
 
 // --- Upstream request bounds ---
 
@@ -93,13 +99,6 @@ const NO_SLICE = /^No slice found for location/i;
  * prefix, as Ensembl words it.
  */
 const MAP_NO_SLICE = "'No slice found for ";
-
-/**
- * How Ensembl's homology endpoints open their answer when `target_species` names no genome
- * in the comparison Ensembl runs for the source species. Matched as a prefix of the whole
- * message: Ensembl's wording, never this service's.
- */
-const GENOMEDB_MISS = "Could not find a GenomeDB named '";
 
 /**
  * Ensembl's refusal of `/lookup/id?expand=1` for a Translation or Exon, sent before any record:
@@ -196,6 +195,17 @@ function assertSequenceRecord(value: unknown): RawSequenceRecord {
 function assertHomologyResponse(value: unknown): RawHomologyResponse {
   const obj = assertPlainObject(value, 'homology_response');
   if (!Array.isArray(obj.data)) throw unexpectedShape('homology_response');
+  for (const row of obj.data) {
+    const { id, homologies } = assertPlainObject(row, 'homology_response');
+    if (typeof id !== 'string' || !id) throw unexpectedShape('homology_response');
+    if (homologies === undefined) continue;
+    if (!Array.isArray(homologies)) throw unexpectedShape('homology_response');
+    for (const hit of homologies) {
+      const entry = assertPlainObject(hit, 'homology_response');
+      const targetId = isPlainObject(entry.target) ? (entry.target.id ?? entry.id) : entry.id;
+      if (typeof targetId !== 'string' || !targetId) throw unexpectedShape('homology_response');
+    }
+  }
   return obj as RawHomologyResponse;
 }
 
@@ -310,7 +320,7 @@ function awaitShared<T>(load: Promise<T>, signal: AbortSignal, remainingMs: numb
 const VERSIONED_STABLE_ID = /^(ENS[A-Z]*\d{11}|LRG_\d+[tp]\d+)\.\d+$/i;
 
 /** The ID without its version when it is a versioned stable ID; otherwise unchanged. */
-function unversioned(id: string): string {
+export function unversioned(id: string): string {
   return id.replace(VERSIONED_STABLE_ID, '$1');
 }
 
@@ -448,14 +458,65 @@ function canonicalTranscriptId(raw: string | undefined): string | undefined {
   return raw?.endsWith('.') ? raw.slice(0, -1) : raw;
 }
 
-function normalizeGene(raw: RawGeneRecord): GeneRecord {
-  const desc = raw.description?.split('[')[0]?.trim();
+/** Only Ensembl's terminal attribution is metadata. Brackets also occur inside gene names. */
+function geneDescription(description: string | undefined): string | undefined {
+  const text = description?.trim();
+  if (!text?.endsWith(']')) return text;
+  const tag = text.lastIndexOf('[Source:');
+  return tag >= 0 && text.indexOf(']', tag) === text.length - 1 && text.lastIndexOf('[') === tag
+    ? text.slice(0, tag).trimEnd()
+    : text;
+}
+
+function maneAccessions({ MANE }: RawTranscriptRecord) {
+  const maneSelect = MANE?.find((entry) => entry.type === 'MANE_Select')?.refseq_match;
+  const manePlusClinical = MANE?.find((entry) => entry.type === 'MANE_Plus_Clinical')?.refseq_match;
+  return {
+    ...(maneSelect && { maneSelect }),
+    ...(manePlusClinical && { manePlusClinical }),
+  };
+}
+
+function transcriptDetails(raw: RawTranscriptRecord) {
+  const protein = raw.Translation;
+  return {
+    ...maneAccessions(raw),
+    ...(protein && {
+      translation: {
+        id: protein.id,
+        ...(safeInteger(protein.version) && { version: protein.version }),
+        start: protein.start,
+        end: protein.end,
+        length: protein.length,
+      },
+    }),
+    ...(raw.Exon && {
+      exons: raw.Exon.map(({ id, version, start, end, strand }) => ({
+        id,
+        ...(safeInteger(version) && { version }),
+        start,
+        end,
+        strand,
+      })),
+    }),
+  };
+}
+
+function normalizeGene(raw: RawGeneRecord, expanded: boolean): GeneRecord {
+  const desc = geneDescription(raw.description);
   const canonical = canonicalTranscriptId(raw.canonical_transcript);
   return {
     id: raw.id,
     ...(safeInteger(raw.version) && { version: raw.version }),
     ...(canonical && { canonicalTranscript: canonical }),
-    ...(raw.object_type === 'Transcript' && raw.Parent && { parentGeneId: raw.Parent }),
+    ...(raw.object_type === 'Transcript' && {
+      ...(raw.Parent && { parentGeneId: raw.Parent }),
+      ...(safeInteger(raw.length) && { lengthInBp: raw.length }),
+      ...((raw.is_canonical === 1 || raw.is_canonical === 0) && {
+        isCanonical: raw.is_canonical === 1,
+      }),
+      ...(expanded && transcriptDetails(raw)),
+    }),
     ...(raw.species && { species: raw.species }),
     ...(raw.display_name && { displayName: raw.display_name }),
     ...(desc ? { description: desc } : {}),
@@ -466,21 +527,18 @@ function normalizeGene(raw: RawGeneRecord): GeneRecord {
     ...(typeof raw.strand === 'number' && { strand: raw.strand }),
     ...(raw.assembly_name && { assemblyName: raw.assembly_name }),
     ...(raw.Transcript && {
-      transcripts: raw.Transcript.map((t) => {
-        const maneSelect = t.MANE?.find((entry) => entry.type === 'MANE_Select')?.refseq_match;
-        return {
-          id: t.id,
-          ...(safeInteger(t.version) && { version: t.version }),
-          ...(maneSelect && { maneSelect }),
-          ...(t.display_name && { displayName: t.display_name }),
-          ...(t.biotype && { biotype: t.biotype }),
-          isCanonical: t.is_canonical === 1,
-          ...(typeof t.start === 'number' && { start: t.start }),
-          ...(typeof t.end === 'number' && { end: t.end }),
-          ...(typeof t.strand === 'number' && { strand: t.strand }),
-          ...(typeof t.length === 'number' && { lengthInBp: t.length }),
-        };
-      }),
+      transcripts: raw.Transcript.map((t) => ({
+        id: t.id,
+        ...(safeInteger(t.version) && { version: t.version }),
+        ...maneAccessions(t),
+        ...(t.display_name && { displayName: t.display_name }),
+        ...(t.biotype && { biotype: t.biotype }),
+        isCanonical: t.is_canonical === 1,
+        ...(typeof t.start === 'number' && { start: t.start }),
+        ...(typeof t.end === 'number' && { end: t.end }),
+        ...(typeof t.strand === 'number' && { strand: t.strand }),
+        ...(typeof t.length === 'number' && { lengthInBp: t.length }),
+      })),
     }),
   };
 }
@@ -575,131 +633,6 @@ function normalizeOverlapFeature(raw: RawOverlapFeature): OverlapFeature {
   };
 }
 
-const NUCLEOTIDE_ALLELE = /^[ACGT]+$/i;
-
-/**
- * True when an Ensembl `allele_string` (`ref/alt…`) carries a deletion alternate —
- * either an explicit `"-"` alternate (never index-0 `ref`, which marks an insertion
- * like `"-/G"`) or an anchored pure deletion where a nucleotide `alt` is shorter than
- * nucleotide `ref` and completely covered by non-overlapping shared prefix + suffix
- * bases (single-base, multi-base, right-anchored, or two-sided).
- */
-function hasDeletionAllele(alleleString: string | undefined): boolean {
-  if (!alleleString) return false;
-  const [ref, ...alts] = alleleString.split('/');
-  if (!ref || alts.length === 0) return false;
-  const refUpper = NUCLEOTIDE_ALLELE.test(ref) ? ref.toUpperCase() : undefined;
-  for (const alt of alts) {
-    if (alt === '-') return true;
-    if (!refUpper || alt.length >= refUpper.length || !NUCLEOTIDE_ALLELE.test(alt)) continue;
-    const altUpper = alt.toUpperCase();
-    let prefix = 0;
-    while (prefix < altUpper.length && refUpper[prefix] === altUpper[prefix]) prefix++;
-    let suffix = 0;
-    const maxSuffix = altUpper.length - prefix;
-    while (
-      suffix < maxSuffix &&
-      refUpper[refUpper.length - 1 - suffix] === altUpper[altUpper.length - 1 - suffix]
-    ) {
-      suffix++;
-    }
-    if (prefix + suffix === altUpper.length) return true;
-  }
-  return false;
-}
-
-function normalizeVep(raw: RawVepRecord): VepRecord {
-  return {
-    ...(raw.allele_string && { alleleString: raw.allele_string }),
-    ...(typeof raw.strand === 'number' && { strand: raw.strand }),
-    ...(raw.input && { input: raw.input }),
-    ...(raw.seq_region_name && { chromosome: raw.seq_region_name }),
-    ...(typeof raw.start === 'number' && { start: raw.start }),
-    ...(typeof raw.end === 'number' && { end: raw.end }),
-    ...(raw.assembly_name && { assemblyName: raw.assembly_name }),
-    ...(raw.most_severe_consequence && {
-      mostSevereConsequence: raw.most_severe_consequence,
-    }),
-    transcriptConsequences: (raw.transcript_consequences ?? []).map((tc) => ({
-      ...(tc.variant_allele && { variantAllele: tc.variant_allele }),
-      ...(typeof tc.canonical === 'number' && { canonical: tc.canonical === 1 }),
-      ...(tc.mane_select && { maneSelect: tc.mane_select }),
-      ...(tc.transcript_id && { transcriptId: tc.transcript_id }),
-      ...(tc.gene_id && { geneId: tc.gene_id }),
-      ...(tc.gene_symbol && { geneSymbol: tc.gene_symbol }),
-      consequenceTerms: tc.consequence_terms ?? [],
-      ...(tc.impact && { impact: tc.impact }),
-      ...(tc.biotype && { biotype: tc.biotype }),
-      ...(tc.hgvsc && { hgvsc: tc.hgvsc }),
-      ...(tc.hgvsp && { hgvsp: tc.hgvsp }),
-      ...(tc.amino_acids && { aminoAcids: tc.amino_acids }),
-      ...(tc.sift_prediction && typeof tc.sift_score === 'number'
-        ? { sift: { prediction: tc.sift_prediction, score: tc.sift_score } }
-        : tc.sift && { sift: tc.sift }),
-      ...(tc.polyphen_prediction && typeof tc.polyphen_score === 'number'
-        ? { polyphen: { prediction: tc.polyphen_prediction, score: tc.polyphen_score } }
-        : tc.polyphen && { polyphen: tc.polyphen }),
-    })),
-    colocatedVariants: (raw.colocated_variants ?? []).map((cv) => {
-      /**
-       * Ensembl keys a deletion allele's terms with an empty allele (`:pathogenic` on
-       * rs63749819 `T/-`, rs113993960 `TCTT/T/TCTTCTT`, rs80338939 `CCCCCC/CCCCC/CCCCCCC`).
-       * Read the empty key as `-` only when an alternate in `allele_string` is `-` or an
-       * anchored pure deletion; insertions, SNVs, delins, and malformed records attribute nothing.
-       */
-      const emptyKey = hasDeletionAllele(cv.allele_string) ? '-' : '';
-      const termsByAllele = new Map<string, string[]>();
-      for (const segment of cv.clin_sig_allele?.split(';') ?? []) {
-        const [annotated, term, ...extra] = segment.split(':').map((part) => part.trim());
-        const allele = annotated || emptyKey;
-        if (!allele || !term || extra.length > 0) continue;
-        const terms = termsByAllele.get(allele) ?? [];
-        terms.push(term);
-        termsByAllele.set(allele, terms);
-      }
-      const clinicalSignificance = cv.clin_sig ?? cv.clinical_significance;
-      const frequencies = alleleFrequencies(cv.frequencies);
-      return {
-        ...(cv.id && { id: cv.id }),
-        ...(cv.allele_string && { alleleString: cv.allele_string }),
-        ...(typeof cv.strand === 'number' && { strand: cv.strand }),
-        ...(clinicalSignificance?.length && { clinicalSignificance }),
-        ...(termsByAllele.size > 0 && {
-          clinicalSignificanceByAllele: Object.fromEntries(termsByAllele),
-        }),
-        ...(cv.clin_sig_ref_allele && {
-          clinicalSignificanceReferenceAllele: cv.clin_sig_ref_allele,
-        }),
-        ...(cv.clinvar_somatic_classification && {
-          clinicalSignificanceSomatic: cv.clinvar_somatic_classification,
-        }),
-        ...(frequencies && { frequencies }),
-        ...(cv.pubmed?.length && { pubmed: cv.pubmed }),
-        ...(cv.somatic === 1 && { somatic: true }),
-      };
-    }),
-  };
-}
-
-/**
- * A colocated record's `frequencies` (`{ allele: { population: frequency } }`) with only
- * numeric frequencies kept, zeros included; an allele left with none is dropped, and
- * nothing left is `undefined`. Allele keys pass through as Ensembl sends them, on the VEP
- * record's strand.
- */
-function alleleFrequencies(raw: unknown): Record<string, Record<string, number>> | undefined {
-  if (typeof raw !== 'object' || raw === null) return;
-  const byAllele = Object.entries(raw).flatMap(([allele, populations]) => {
-    if (typeof populations !== 'object' || populations === null || Array.isArray(populations))
-      return [];
-    const numeric = Object.entries(populations).filter(
-      (entry): entry is [string, number] => typeof entry[1] === 'number',
-    );
-    return numeric.length > 0 ? [[allele, Object.fromEntries(numeric)] as const] : [];
-  });
-  return byAllele.length > 0 ? Object.fromEntries(byAllele) : undefined;
-}
-
 type RawHomologyDataEntry = NonNullable<RawHomologyResponse['data']>[number];
 
 function normalizeHomologyEntry(dataEntry: RawHomologyDataEntry | undefined): HomologyResult {
@@ -728,9 +661,16 @@ function normalizeHomologyEntry(dataEntry: RawHomologyDataEntry | undefined): Ho
   };
 }
 
-function normalizeHomology(raw: RawHomologyResponse, sourceId: string): HomologyResult {
-  const dataEntry = raw.data?.find((d) => d.id === sourceId) ?? raw.data?.[0];
-  return normalizeHomologyEntry(dataEntry);
+function normalizeHomology(raw: RawHomologyResponse): HomologyResult {
+  const data = raw.data ?? [];
+  const first = data[0];
+  if (data.length < 2 || !first) return normalizeHomologyEntry(first);
+  if (data.some((d) => d.id !== first.id))
+    throw serviceUnavailable('Ensembl returned different source genes for the same homology ID.');
+  return normalizeHomologyEntry({
+    id: first.id,
+    homologies: data.flatMap((d) => d.homologies ?? []),
+  });
 }
 
 function normalizeXref(raw: RawXrefEntry): XrefEntry {
@@ -743,6 +683,7 @@ function normalizeXref(raw: RawXrefEntry): XrefEntry {
     ...(raw.info_type && { infoType: raw.info_type }),
     ...(raw.info_text && { infoText: raw.info_text }),
     ...(raw.linkage_types?.length ? { linkageTypes: raw.linkage_types } : {}),
+    ...(raw.synonyms?.length ? { synonyms: raw.synonyms } : {}),
   };
 }
 
@@ -953,6 +894,7 @@ export class EnsemblService {
   private panHomologySpecies: ReadonlySet<string> | undefined;
   /** The pan-taxonomic species read in flight, shared by every call waiting on it. */
   private panHomologyLoad: PanHomologyLoad | undefined;
+  private targetIndex: ReturnType<typeof indexTargets> | undefined;
   /**
    * Ensembl's external database names, kept for the process lifetime on the same grounds as
    * assemblies once a read succeeds; a failed read is never kept.
@@ -1006,10 +948,16 @@ export class EnsemblService {
       });
 
       if (response.status === 429) {
-        const retryAfter = response.headers.get('Retry-After');
+        const error = await httpErrorFromResponse(response, { captureBody: false });
+        const header = response.headers.get('Retry-After');
+        // Ensembl also uses decimal seconds. Round up so a retry never starts early.
+        const seconds =
+          header && /^\d+\.\d+$/.test(header) ? Math.ceil(Number(header)) : error.data?.retryAfter;
+        const retryAfter = safeInteger(seconds) ? seconds : undefined;
         throw serviceUnavailable(
-          `Ensembl rate limit exceeded.${retryAfter ? ` Retry after ${retryAfter}s.` : ''}`,
-          { retryAfter: retryAfter ? Number(retryAfter) : undefined },
+          `Ensembl rate limit exceeded.${retryAfter !== undefined ? ` Retry after ${retryAfter}s.` : ''}`,
+          { retryAfter },
+          { cause: error },
         );
       }
 
@@ -1035,11 +983,8 @@ export class EnsemblService {
 
   // --- withRetry wrapper ---
 
-  private async fetchWithRetry<T>(
-    path: string,
-    ctx: Context,
-    options?: RequestOptions,
-  ): Promise<T> {
+  /** Reads an Ensembl path within this call's shared deadline. Endpoint readers validate the JSON. */
+  async request(path: string, ctx: Context, options?: RequestOptions): Promise<unknown> {
     const callStart = this.callStarts.get(ctx) ?? Date.now();
     this.callStarts.set(ctx, callStart);
     const reqCtx = requestContextService.createRequestContext({
@@ -1047,7 +992,7 @@ export class EnsemblService {
       parentContext: ctx,
     });
     try {
-      return await withRetry((attempt) => this.fetchJson<T>(path, ctx, options, attempt), {
+      return await withRetry((attempt) => this.fetchJson<unknown>(path, ctx, options, attempt), {
         // A fixed label, not the path: a path echoes caller input the tools' message
         // patterns could misread as an input error. It rides the log context instead.
         operation: 'Ensembl request',
@@ -1184,8 +1129,8 @@ export class EnsemblService {
   ): Promise<GeneRecord> {
     const expand = expandTranscripts ? '?expand=1&mane=1' : '';
     const path = `/lookup/symbol/${encodeURIComponent(species)}/${encodeURIComponent(symbol)}${expand}`;
-    const raw = assertLookupRecord<RawGeneRecord>(await this.fetchWithRetry<unknown>(path, ctx));
-    return normalizeGene(raw);
+    const raw = assertLookupRecord<RawGeneRecord>(await this.request(path, ctx));
+    return normalizeGene(raw, expandTranscripts);
   }
 
   private async lookupIdAsGene(
@@ -1198,10 +1143,7 @@ export class EnsemblService {
     let raw: RawGeneRecord;
     try {
       raw = assertLookupRecord<RawGeneRecord>(
-        await this.fetchWithRetry<unknown>(
-          expandTranscripts ? `${path}?expand=1&mane=1` : path,
-          ctx,
-        ),
+        await this.request(expandTranscripts ? `${path}?expand=1&mane=1` : path, ctx),
       );
     } catch (err) {
       if (
@@ -1212,13 +1154,15 @@ export class EnsemblService {
         return this.rethrowRetired(id, err, ctx);
       }
       const other = otherObject(
-        assertLookupRecord<RawLookupObject>(await this.fetchWithRetry<unknown>(path, ctx)),
+        assertLookupRecord<RawLookupObject>(await this.request(path, ctx)),
         ...expected,
       );
       if (!other) throw err;
       return other;
     }
-    return otherObject(raw, ...expected) ?? { kind: 'gene', gene: normalizeGene(raw) };
+    return (
+      otherObject(raw, ...expected) ?? { kind: 'gene', gene: normalizeGene(raw, expandTranscripts) }
+    );
   }
 
   /**
@@ -1237,7 +1181,7 @@ export class EnsemblService {
   }
 
   /**
-   * The expanded gene record for a stable ID that names a gene, or what Ensembl holds under it
+   * The gene record (expanded by default) for a gene ID, or what Ensembl holds under it
    * instead. One request answers a gene or a transcript; Ensembl refuses to expand a translation
    * or exon, and one unexpanded request then names its type (the refusal stands if it names
    * none). `lookupGeneById` accepts both Gene and Transcript; `lookupGeneOnly` accepts only Gene.
@@ -1245,8 +1189,9 @@ export class EnsemblService {
   lookupGeneOnly(
     id: string,
     ctx: Context,
+    expandTranscripts = true,
   ): Promise<{ kind: 'gene'; gene: GeneRecord } | OtherObject> {
-    return this.lookupIdAsGene(id, true, ['Gene'], ctx);
+    return this.lookupIdAsGene(id, expandTranscripts, ['Gene'], ctx);
   }
 
   /**
@@ -1271,7 +1216,7 @@ export class EnsemblService {
     if (expandTranscripts) body.expand = 1;
     const path = `/lookup/id${expandTranscripts ? '?expand=1&mane=1' : ''}`;
     const raw = assertLookupMap<RawGeneRecord>(
-      await this.fetchWithRetry<unknown>(path, ctx, {
+      await this.request(path, ctx, {
         method: 'POST',
         body,
       }),
@@ -1284,7 +1229,7 @@ export class EnsemblService {
       if (missingKeys.length > 0) {
         try {
           unexpanded = assertLookupMap<RawGeneRecord>(
-            await this.fetchWithRetry<unknown>('/lookup/id', ctx, {
+            await this.request('/lookup/id', ctx, {
               method: 'POST',
               body: { ids: missingKeys },
             }),
@@ -1306,7 +1251,10 @@ export class EnsemblService {
     }
 
     const toEntry = (record: RawGeneRecord): BatchIdLookupEntry =>
-      otherObject(record, 'Gene', 'Transcript') ?? { kind: 'gene', gene: normalizeGene(record) };
+      otherObject(record, 'Gene', 'Transcript') ?? {
+        kind: 'gene',
+        gene: normalizeGene(record, expandTranscripts),
+      };
 
     const result = new Map<string, BatchIdLookupEntry>();
     for (const id of ids) {
@@ -1342,7 +1290,7 @@ export class EnsemblService {
     const body: Record<string, unknown> = { symbols };
     if (expandTranscripts) body.expand = 1;
     const raw = assertLookupMap<RawGeneRecord>(
-      await this.fetchWithRetry<unknown>(
+      await this.request(
         `/lookup/symbol/${encodeURIComponent(species)}${expandTranscripts ? '?expand=1&mane=1' : ''}`,
         ctx,
         { method: 'POST', body },
@@ -1350,7 +1298,7 @@ export class EnsemblService {
     );
     const result = new Map<string, GeneRecord>();
     for (const [k, v] of Object.entries(raw)) {
-      if (v) result.set(k, normalizeGene(v));
+      if (v) result.set(k, normalizeGene(v, expandTranscripts));
     }
     return result;
   }
@@ -1366,7 +1314,7 @@ export class EnsemblService {
    */
   async getGeneIdsBySymbol(symbol: string, species: string, ctx: Context): Promise<string[]> {
     const path = `/xrefs/symbol/${encodeURIComponent(species)}/${encodeURIComponent(symbol)}?object_type=gene`;
-    const raw = await this.fetchWithRetry<unknown>(path, ctx).catch((err: unknown) => {
+    const raw = await this.request(path, ctx).catch((err: unknown) => {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) return [];
       throw err;
     });
@@ -1422,15 +1370,27 @@ export class EnsemblService {
 
   /**
    * Best-effort species lookup for any stable ID (Gene, Transcript, Translation, Exon) via
-   * `/lookup/id/:id`, for the optional flank-padding check. A side read through
+   * `/lookup/id/:id`, for flank padding or, with a confirmed ID and type, species correction. A side read through
    * {@link readSecondary}: a failed or malformed read answers `undefined`, so it never
    * starves the primary sequence call; caller cancellation propagates.
    */
-  lookupSpeciesById(id: string, ctx: Context): Promise<string | undefined> {
-    const path = `/lookup/id/${encodeURIComponent(unversioned(id))}`;
+  lookupSpeciesById(
+    id: string,
+    ctx: Context,
+    expectedType?: 'Gene' | 'Translation' | 'Transcript',
+  ): Promise<string | undefined> {
+    const stableId = unversioned(id);
+    const path = `/lookup/id/${encodeURIComponent(stableId)}`;
     return this.readSecondary('Ensembl species lookup by ID', ctx, async (attempt) => {
       const raw = await this.fetchJson<unknown>(path, ctx, undefined, attempt);
-      if (isPlainObject(raw) && typeof raw.species === 'string' && raw.species.length > 0) {
+      if (isPlainObject(raw) && typeof raw.species === 'string' && raw.species.trim()) {
+        if (
+          expectedType &&
+          (raw.object_type !== expectedType ||
+            typeof raw.id !== 'string' ||
+            raw.id.toUpperCase() !== stableId.toUpperCase())
+        )
+          return;
         return raw.species;
       }
       throw unexpectedShape('lookup_record');
@@ -1464,7 +1424,7 @@ export class EnsemblService {
       try {
         const params = ['synonyms=1', ...coordSystemParams(assembly)].join('&');
         const raw = assertRegionSynonyms(
-          await this.fetchWithRetry<unknown>(
+          await this.request(
             `/info/assembly/${encodeURIComponent(species)}/${encodeURIComponent(name)}?${params}`,
             ctx,
             { check: 'alias' },
@@ -1646,9 +1606,7 @@ export class EnsemblService {
       );
     }
     return readTranscriptLookup(
-      await this.fetchWithRetry<unknown>(path, ctx).catch((err: unknown) =>
-        this.rethrowRetired(id, err, ctx),
-      ),
+      await this.request(path, ctx).catch((err: unknown) => this.rethrowRetired(id, err, ctx)),
     );
   }
 
@@ -1672,9 +1630,7 @@ export class EnsemblService {
     else if (mask) params.push(`mask=${mask}`);
     const path = `/sequence/id/${encodeURIComponent(unversioned(id))}?${params.join('&')}`;
     const raw = assertSequenceRecord(
-      await this.fetchWithRetry<unknown>(path, ctx).catch((err: unknown) =>
-        this.rethrowRetired(id, err, ctx),
-      ),
+      await this.request(path, ctx).catch((err: unknown) => this.rethrowRetired(id, err, ctx)),
     );
     return normalizeSequence(raw, type);
   }
@@ -1693,7 +1649,7 @@ export class EnsemblService {
     if (mask) params.push(`mask=${mask}`);
     params.push(...coordSystemParams(assembly));
     if (params.length > 0) path += `?${params.join('&')}`;
-    const raw = assertSequenceRecord(await this.fetchWithRetry<unknown>(path, ctx));
+    const raw = assertSequenceRecord(await this.request(path, ctx));
     return normalizeSequence(raw, 'genomic');
   }
 
@@ -1710,13 +1666,32 @@ export class EnsemblService {
     biotype: string | undefined,
     ctx: Context,
     assembly?: string,
+    consequence?: string,
   ): Promise<OverlapFeature[]> {
     const featureParams = features.map((f) => `feature=${encodeURIComponent(f)}`).join('&');
     let path = `/overlap/region/${encodeURIComponent(species)}/${encodeURIComponent(region)}?${featureParams}`;
     if (biotype) path += `&biotype=${encodeURIComponent(biotype)}`;
+    if (consequence) path += `&so_term=${encodeURIComponent(consequence)}`;
     for (const param of coordSystemParams(assembly)) path += `&${param}`;
-    const raw = assertArray<RawOverlapFeature>(await this.fetchWithRetry<unknown>(path, ctx));
+    const raw = assertArray<RawOverlapFeature>(await this.request(path, ctx));
     return raw.map(normalizeOverlapFeature);
+  }
+
+  /** Suggestions for an unmatched SO term. Failure leaves the overlap result intact. */
+  getConsequenceTerms(ctx: Context): Promise<string[] | undefined> {
+    return this.readSecondary('Ensembl consequence terms', ctx, async (attempt) => {
+      const data = await this.fetchJson<unknown>(
+        '/info/variation/consequence_types',
+        ctx,
+        undefined,
+        attempt,
+      );
+      return assertArray<unknown>(data).map((row) => {
+        if (!isPlainObject(row) || typeof row.SO_term !== 'string')
+          throw unexpectedShape('consequence_types');
+        return row.SO_term;
+      });
+    });
   }
 
   // --- Assembly ---
@@ -1734,11 +1709,7 @@ export class EnsemblService {
     const cached = this.assemblies.get(species);
     if (cached) return cached;
     const raw = assertPlainObject(
-      await this.fetchWithRetry<unknown>(
-        `/info/assembly/${encodeURIComponent(species)}`,
-        ctx,
-        options,
-      ),
+      await this.request(`/info/assembly/${encodeURIComponent(species)}`, ctx, options),
       'assembly_object',
     ) as RawAssemblyInfo;
     const defaultName =
@@ -1844,16 +1815,14 @@ export class EnsemblService {
         request((path) => this.fetchJson<unknown>(path, ctx, undefined, attempt)),
       );
     }
-    return request((path) => this.fetchWithRetry<unknown>(path, ctx, { check: 'map' }));
+    return request((path) => this.request(path, ctx, { check: 'map' }));
   }
 
   // --- VEP ---
 
   private async fetchVep(species: string, route: string, ctx: Context): Promise<VepRecord[]> {
-    const path = `/vep/${encodeURIComponent(species)}/${route}?hgvs=1&canonical=1&mane=1`;
-    const raw = assertArray<RawVepRecord>(
-      await this.fetchWithRetry<unknown>(path, ctx, { check: 'vep' }),
-    );
+    const path = `/vep/${encodeURIComponent(species)}/${route}?hgvs=1&canonical=1&mane=1&vcf_string=1`;
+    const raw = assertArray<RawVepRecord>(await this.request(path, ctx, { check: 'vep' }));
     return raw.map(normalizeVep);
   }
 
@@ -2002,64 +1971,60 @@ export class EnsemblService {
     return load;
   }
 
-  /**
-   * One homology request (`path` ends in its query string). A `target_species` outside the
-   * comparison Ensembl runs for the source species answers a GenomeDB miss; when Ensembl's
-   * pan-taxonomic comparison holds both species, the request is repeated there. Membership is
-   * checked first because Ensembl crashes, rather than rejects, a pan request from a source
-   * outside it. A pair it cannot try fails as `target_not_compared`. Both requests send
-   * `sequence=none`: nothing reads the aligned sequences Ensembl otherwise sends per row
-   * (42% of the HBB orthologue body).
-   */
+  /** One bounded read across all five divisions. An incomplete catalog cannot prove uniqueness. */
+  private async homologyCatalog(ctx: Context) {
+    if (this.targetIndex) return this.targetIndex;
+    const index = await this.readSecondary(
+      'Ensembl homology target catalogs',
+      ctx,
+      async (attempt) => {
+        const reads = await Promise.allSettled(
+          DIVISION_VALUES.map(async (division) => {
+            const value = await this.fetchJson<unknown>(
+              `/info/species?division=${division}`,
+              ctx,
+              undefined,
+              attempt,
+            );
+            const rows = assertSpeciesResponse(value).species;
+            if (!rows?.length) throw unexpectedShape('species_response');
+            return rows;
+          }),
+        );
+        return indexTargets(
+          reads.flatMap((r) => {
+            if (r.status === 'rejected') throw r.reason;
+            return r.value;
+          }),
+        );
+      },
+    );
+    this.targetIndex ??= index;
+    return this.targetIndex;
+  }
+
   private async requestHomology(
     path: string,
     species: string,
-    targetSpecies: string | undefined,
+    targetSpecies: string | string[] | undefined,
     ctx: Context,
-  ): Promise<{ raw: RawHomologyResponse; comparison?: 'pan_homology' }> {
-    const query = targetSpecies
-      ? `${path}&sequence=none&target_species=${encodeURIComponent(targetSpecies)}`
-      : `${path}&sequence=none`;
-    try {
-      return {
-        raw: assertHomologyResponse(await this.fetchWithRetry<unknown>(query, ctx)),
-      };
-    } catch (err) {
-      if (!targetSpecies || !(err instanceof McpError) || !err.message.startsWith(GENOMEDB_MISS)) {
-        throw err;
-      }
-      const outsideDefault = `${targetSpecies} is outside the homology comparison Ensembl runs for ${species}, and`;
-      let members: ReadonlySet<string>;
-      try {
-        members = await this.getPanHomologySpecies(ctx);
-      } catch (readErr) {
-        if (ctx.signal.aborted) throw readErr;
-        ctx.log.warning('Pan-taxonomic species read failed', {
-          error: readErr instanceof Error ? readErr.message : String(readErr),
-        });
-        throw validationError(
-          `${outsideDefault} the species list of Ensembl's pan-taxonomic comparison could not be read, so the pair was not tried there; retrying later may answer it.`,
-          { reason: 'target_not_compared' },
-          { cause: readErr },
-        );
-      }
-      const outside = [species, targetSpecies].filter((name) => !members.has(name.toLowerCase()));
-      if (outside.length > 0) {
-        const viaOrtholog = outside.includes(species)
-          ? ` To reach ${targetSpecies}, omit target_species to find this gene's ortholog in a species that comparison holds (caenorhabditis_elegans for a Caenorhabditis gene), then query from that ortholog.`
-          : '';
-        throw validationError(
-          `${outsideDefault} Ensembl's pan-taxonomic comparison does not list ${outside.join(' or ')} among its species, which it names in Ensembl's internal form (homo_sapiens).${viaOrtholog}`,
-          { reason: 'target_not_compared' },
-        );
-      }
-      return {
-        raw: assertHomologyResponse(
-          await this.fetchWithRetry<unknown>(`${query}&compara=pan_homology`, ctx),
-        ),
-        comparison: 'pan_homology',
-      };
-    }
+  ) {
+    const read = async (query: string) =>
+      assertHomologyResponse(await this.request(`${path}&sequence=none${query}`, ctx));
+    const values = Array.isArray(targetSpecies)
+      ? targetSpecies
+      : targetSpecies
+        ? [targetSpecies]
+        : [];
+    if (!values.length) return { raw: await read('') };
+    return readTargets(
+      species,
+      values,
+      read,
+      () => this.homologyCatalog(ctx),
+      () => this.getPanHomologySpecies(ctx),
+      ctx.signal,
+    );
   }
 
   /**
@@ -2095,10 +2060,10 @@ export class EnsemblService {
     symbol: string,
     species: string,
     type: string,
-    targetSpecies: string | undefined,
+    targetSpecies: string | string[] | undefined,
     ctx: Context,
   ): Promise<HomologyResult> {
-    const { raw, comparison } = await this.requestHomology(
+    const { raw, ...details } = await this.requestHomology(
       `/homology/symbol/${encodeURIComponent(species)}/${encodeURIComponent(symbol)}?type=${encodeURIComponent(type)}`,
       species,
       targetSpecies,
@@ -2107,7 +2072,6 @@ export class EnsemblService {
 
     const byId = new Map<string, RawHomologyDataEntry>();
     for (const entry of raw.data ?? []) {
-      if (!entry?.id) continue;
       const existing = byId.get(entry.id);
       if (existing) {
         existing.homologies = [...(existing.homologies ?? []), ...(entry.homologies ?? [])];
@@ -2121,15 +2085,13 @@ export class EnsemblService {
 
     if (byId.size <= 1) {
       const only = byId.values().next().value;
-      return { ...normalizeHomologyEntry(only), ...(comparison && { comparison }) };
+      return { ...normalizeHomologyEntry(only), ...details };
     }
 
     const lookupPath = `/lookup/symbol/${encodeURIComponent(species)}/${encodeURIComponent(symbol)}`;
     let resolvedId: string | undefined;
     try {
-      const lookup = assertLookupRecord<RawGeneRecord>(
-        await this.fetchWithRetry<unknown>(lookupPath, ctx),
-      );
+      const lookup = assertLookupRecord<RawGeneRecord>(await this.request(lookupPath, ctx));
       resolvedId = lookup.id;
     } catch (err) {
       if (!isDirectSymbolMiss(err)) throw err;
@@ -2138,7 +2100,7 @@ export class EnsemblService {
     if (resolvedId && byId.has(resolvedId)) {
       return {
         ...normalizeHomologyEntry(byId.get(resolvedId)),
-        ...(comparison && { comparison }),
+        ...details,
       };
     }
 
@@ -2161,28 +2123,43 @@ export class EnsemblService {
     id: string,
     species: string,
     type: string,
-    targetSpecies: string | undefined,
+    targetSpecies: string | string[] | undefined,
     ctx: Context,
   ): Promise<HomologyResult> {
     const queryId = unversioned(id);
-    const { raw, comparison } = await this.requestHomology(
-      `/homology/id/${encodeURIComponent(species)}/${encodeURIComponent(queryId)}?type=${encodeURIComponent(type)}`,
-      species,
-      targetSpecies,
-      ctx,
-    );
+    const read = (source: string) =>
+      this.requestHomology(
+        `/homology/id/${encodeURIComponent(source)}/${encodeURIComponent(queryId)}?type=${encodeURIComponent(type)}`,
+        source,
+        targetSpecies,
+        ctx,
+      );
+    let answer = await read(species);
+    let source = species;
     // An ID absent from the source species answers HTTP 200 {"data":[]}; a known gene
     // with no homologs still carries its own entry with an empty homologies list. The
     // pan-taxonomic comparison answers {"data":[]} for a gene outside its trees; the GenomeDB
     // miss before it already showed the gene is in the source species.
-    if (!raw.data?.length && !comparison) {
+    if (!answer.raw.data?.length && !answer.comparison) {
+      const confirmed = await this.lookupSpeciesById(queryId, ctx, 'Gene');
+      if (confirmed && confirmed.toLowerCase() !== species.toLowerCase()) {
+        source = confirmed;
+        answer = await read(source);
+      }
+    }
+    const { raw, ...details } = answer;
+    if (!raw.data?.length && !details.comparison) {
       return this.rethrowRetired(
         id,
-        notFound(`Gene ID "${id}" not found in ${species}.`, { reason: 'not_found' }),
+        notFound(`Gene ID "${id}" not found in ${source}.`, { reason: 'not_found' }),
         ctx,
       );
     }
-    return { ...normalizeHomology(raw, queryId), ...(comparison && { comparison }) };
+    return {
+      ...normalizeHomology(raw),
+      ...details,
+      ...(source !== species && { correctedSpecies: source }),
+    };
   }
 
   // --- Xrefs ---
@@ -2199,9 +2176,7 @@ export class EnsemblService {
     if (allLevels) params.set('all_levels', '1');
     if (params.size) path += `?${params}`;
     const raw = assertArray<RawXrefEntry>(
-      await this.fetchWithRetry<unknown>(path, ctx).catch((err: unknown) =>
-        this.rethrowRetired(id, err, ctx),
-      ),
+      await this.request(path, ctx).catch((err: unknown) => this.rethrowRetired(id, err, ctx)),
     );
     return raw.map(normalizeXref);
   }
@@ -2233,7 +2208,7 @@ export class EnsemblService {
   async listSpecies(division: string | undefined, ctx: Context): Promise<SpeciesInfo[]> {
     let path = '/info/species';
     if (division) path += `?division=${encodeURIComponent(division)}`;
-    const raw = assertSpeciesResponse(await this.fetchWithRetry<unknown>(path, ctx));
+    const raw = assertSpeciesResponse(await this.request(path, ctx));
     return normalizeSpecies(raw);
   }
 }

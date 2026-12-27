@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "ensembl-mcp-server",
   "version": "0.7.6",
-  "description": "Look up genes, sequences, variants, homologs, and cross-database xrefs from Ensembl REST.",
+  "description": "Ensembl genes, sequences, homologs, phenotypes, xrefs, coordinate maps and variant consequences.",
   "author": { "name": "cyanheads" },
   "repository": {
     "type": "git",
@@ -41,7 +41,7 @@
     "clamp_limits": {
       "type": "boolean",
       "title": "Clamp oversized page requests",
-      "description": "Clamp an ensembl_query_region or ensembl_get_xrefs max_results above 5,000 to 5,000 with a notice. Turn off to reject larger values instead.",
+      "description": "Limit max_results to 5,000 with a notice for ensembl_query_region, ensembl_get_xrefs and ensembl_get_phenotypes. Turn off to reject larger values instead.",
       "default": true,
       "required": false
     }

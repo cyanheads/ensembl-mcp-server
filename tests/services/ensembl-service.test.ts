@@ -13,10 +13,12 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensemblGetHomology } from '@/mcp-server/tools/definitions/get-homology.tool.js';
+import { ensemblGetPhenotypes } from '@/mcp-server/tools/definitions/get-phenotypes.tool.js';
 import { ensemblGetSequence } from '@/mcp-server/tools/definitions/get-sequence.tool.js';
 import { ensemblGetXrefs } from '@/mcp-server/tools/definitions/get-xrefs.tool.js';
 import { ensemblListSpecies } from '@/mcp-server/tools/definitions/list-species.tool.js';
 import { ensemblLookupGene } from '@/mcp-server/tools/definitions/lookup-gene.tool.js';
+import { ensemblMapCoordinates } from '@/mcp-server/tools/definitions/map-coordinates.tool.js';
 import { ensemblPredictVariant } from '@/mcp-server/tools/definitions/predict-variant.tool.js';
 import { ensemblQueryRegion } from '@/mcp-server/tools/definitions/query-region.tool.js';
 import {
@@ -124,6 +126,12 @@ const TOOL_CALLS = [
   ['ensembl_get_homology (id)', ensemblGetHomology, { id: 'ENSG00000139618' }],
   ['ensembl_get_xrefs', ensemblGetXrefs, { id: 'ENSG00000139618' }],
   ['ensembl_list_species', ensemblListSpecies, {}],
+  [
+    'ensembl_map_coordinates (region)',
+    ensemblMapCoordinates,
+    { species: 'homo_sapiens', region: '17:1-2', to_assembly: 'GRCh37' },
+  ],
+  ['ensembl_get_phenotypes (gene)', ensemblGetPhenotypes, { id: 'ENSG00000001626' }],
 ] as const;
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
@@ -1267,6 +1275,26 @@ describe('EnsemblService', () => {
 
     const lookup = () =>
       getEnsemblService().lookupGeneById('ENSG00000139618', false, createMockContext());
+
+    it.each([
+      ['120', 120],
+      ['Sun, 27 Dec 2026 12:02:00 GMT', 120],
+      ['31.5', 32],
+    ])(
+      'reports a long Retry-After %s as seconds without retrying early',
+      async (header, seconds) => {
+        vi.setSystemTime(new Date('2026-12-27T12:00:00Z'));
+        mockFetch.mockImplementation(() =>
+          Promise.resolve(new Response(null, { status: 429, headers: { 'Retry-After': header } })),
+        );
+        const { error } = await settle(lookup());
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { retryAfter: seconds },
+        });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it('leaves an unrelated VEP 400 alone even when it mentions --assembly', async () => {
       const error = 'No assembly version specified, use --assembly [version]';
@@ -2503,6 +2531,7 @@ describe('EnsemblService', () => {
         );
       mockFetch
         .mockResolvedValueOnce(jsonResponse({ data: [] }))
+        .mockResolvedValueOnce(jsonResponse({ error: "ID 'ENSG00000238009' not found" }, 400))
         .mockResolvedValueOnce(jsonResponse([RETIRED_GENE]));
       await expect(byId('ENSG00000238009')).rejects.toMatchObject({
         code: JsonRpcErrorCode.NotFound,
@@ -2512,6 +2541,8 @@ describe('EnsemblService', () => {
 
       mockFetch
         .mockResolvedValueOnce(jsonResponse({ data: [] }))
+        // Without a confirmed species the archive can still establish that the ID is current.
+        .mockResolvedValueOnce(jsonResponse({ id: 'ENSMUSG00000059552', object_type: 'Gene' }))
         .mockResolvedValueOnce(
           jsonResponse([{ ...CURRENT_GENE, id: 'ENSMUSG00000059552', assembly: 'GRCm39' }]),
         );
@@ -3448,6 +3479,24 @@ describe('EnsemblService', () => {
   });
 
   describe('malformed HTTP 200 container validation (issue #85)', () => {
+    it.each([
+      [{ id: 'ENSG00000139618' }, {}],
+      [{ symbol: 'BRCA2' }, { id: '' }],
+      [{ id: 'ENSG00000139618' }, { id: 42 }],
+      [{ symbol: 'BRCA2' }, { id: 'ENSG00000139618', homologies: {} }],
+      [{ id: 'ENSG00000139618' }, { id: 'ENSG00000139618', homologies: [null] }],
+      [{ symbol: 'BRCA2' }, { id: 'ENSG00000139618', homologies: [{ target: {} }] }],
+    ])('rejects malformed homology rows before grouping (%#)', async (args, row) => {
+      mockFetch.mockResolvedValue(jsonResponse({ data: [row] }));
+      const result = await runTool(ensemblGetHomology, args);
+      expect(result.isError).toBe(true);
+      expect(errorOf(result)).toMatchObject({
+        code: -32000,
+        data: { expected: 'homology_response' },
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
     it.each(TOOL_CALLS)(
       '%s fails unretried as reasonless ServiceUnavailable on HTTP 200 {} (except POST /lookup/id)',
       async (label, def, args) => {

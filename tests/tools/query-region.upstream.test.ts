@@ -5,6 +5,7 @@
  * @module tests/tools/query-region.upstream.test
  */
 
+import type { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   createFetchMock,
@@ -100,6 +101,193 @@ const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
   (result.content ?? []).map((b) => (b as { text?: string }).text ?? '').join('\n');
 
 const invalidRegion = () => ensemblQueryRegion.errors!.find((e) => e.reason === 'invalid_region')!;
+
+describe('variation filters', () => {
+  const input = {
+    region: 'homo_sapiens:17:7674210-7674240',
+    feature: ['variation', 'gene'],
+  } satisfies z.input<typeof ensemblQueryRegion.input>;
+  const row = {
+    feature_type: 'variation',
+    id: 'rs375874539',
+    seq_region_name: '17',
+    start: 7674220,
+    end: 7674220,
+    consequence_type: 'stop_gained',
+    clinical_significance: ['pathogenic'],
+  };
+  const rows = [
+    geneRow,
+    row,
+    { ...row, id: 'rs2', clinical_significance: ['likely pathogenic'] },
+    { ...row, id: 'rs3', clinical_significance: undefined },
+  ];
+
+  it('preserves unfiltered rows with missing significance and the displayed consequence', async () => {
+    routeRegionInfo();
+    http.route({ match: OVERLAP, respond: Response.json(rows) });
+    const result = await runToolContract(ensemblQueryRegion, input);
+    expect(result.structuredContent).toMatchObject({ totalCount: 4 });
+    expect(readMarkdownText(textOf(result))).toContain('stop_gained');
+    expect(textOf(result)).toContain('rs3');
+  });
+
+  const terms = 'https://rest.ensembl.org/info/variation/consequence_types';
+  it.each(['nonsense', 'transcript_variant'])(
+    'passes %s through and matches underscores locally',
+    async (consequence) => {
+      routeRegionInfo();
+      http.route({ match: OVERLAP, respond: Response.json(rows) });
+      const result = await runToolContract(ensemblQueryRegion, {
+        ...input,
+        clinical_significance: 'likely_pathogenic',
+        consequence,
+      });
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 2,
+        features: [{ id: 'rs2' }, { id: geneRow.id }],
+      });
+      expect(textOf(result)).toContain('likely pathogenic');
+      expect(http.calls[0]?.request.url).toContain(`so_term=${consequence}`);
+      expect(http.calls).toHaveLength(2);
+    },
+  );
+
+  it('uses candidate significance labels after upstream filtering and preserves other features', async () => {
+    routeRegionInfo();
+    http.route({ match: OVERLAP, respond: Response.json(rows) });
+    const result = await runToolContract(ensemblQueryRegion, {
+      ...input,
+      clinical_significance: 'benign',
+      consequence: 'nonsense',
+      max_results: 0,
+    });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 1,
+      features: [{ id: geneRow.id }],
+      notice: expect.stringContaining('likely pathogenic, pathogenic'),
+    });
+    expect(textOf(result)).toContain('likely pathogenic, pathogenic');
+    expect(textOf(result)).toContain('5000');
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('treats blanks as omitted and discloses skipped variation filters', async () => {
+    routeRegionInfo();
+    http.route(
+      { match: OVERLAP, once: true, respond: Response.json(rows) },
+      { match: OVERLAP, respond: Response.json([geneRow]) },
+    );
+    const blank = await runToolContract(ensemblQueryRegion, {
+      ...input,
+      clinical_significance: ['', ' '],
+      consequence: ' ',
+    });
+    expect(blank.structuredContent).toMatchObject({ totalCount: 4 });
+    expect(blank.structuredContent).not.toHaveProperty('notice');
+    const skipped = await runToolContract(ensemblQueryRegion, {
+      region: input.region,
+      clinical_significance: 'pathogenic',
+      consequence: 'nonsense',
+    });
+    expect(skipped.structuredContent).toMatchObject({
+      totalCount: 1,
+      notice: expect.stringContaining('skipped'),
+    });
+    expect(readMarkdownText(textOf(skipped))).toContain('clinical_significance');
+    expect(http.calls.some((c) => c.request.url.includes('so_term'))).toBe(false);
+  });
+
+  it('suggests close terms only when absent from the list and no variation came back', async () => {
+    routeRegionInfo();
+    http.route(
+      { match: OVERLAP, respond: Response.json([geneRow]) },
+      {
+        match: terms,
+        respond: Response.json([{ SO_term: 'missense_variant' }, { SO_term: 'stop_gained' }]),
+      },
+    );
+    const miss = await runToolContract(ensemblQueryRegion, {
+      ...input,
+      consequence: 'missence_variant',
+      clinical_significance: 'benign',
+    });
+    expect(miss.structuredContent).toMatchObject({
+      totalCount: 1,
+      notice: expect.stringContaining('Similar names: missense_variant'),
+    });
+    expect(readMarkdownText(textOf(miss))).toContain('Similar names: missense_variant');
+    expect(textOf(miss)).not.toContain('stop_gained');
+    const known = await runToolContract(ensemblQueryRegion, {
+      ...input,
+      consequence: 'Missense_Variant',
+    });
+    expect(known.structuredContent).toMatchObject({
+      totalCount: 1,
+      notice: expect.stringContaining('no variation'),
+    });
+    expect(textOf(known)).not.toContain('absent');
+  });
+
+  it('keeps empty results if suggestions fail and propagates caller cancellation', async () => {
+    const controller = new AbortController();
+    routeRegionInfo();
+    http.route(
+      { match: OVERLAP, respond: Response.json([]) },
+      { match: terms, once: true, respond: new Response(null, { status: 503 }) },
+      {
+        match: terms,
+        respond: () => {
+          controller.abort();
+          throw controller.signal.reason;
+        },
+      },
+    );
+    const query = { ...input, consequence: 'missence_variant' };
+    const result = await runToolContract(ensemblQueryRegion, query);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 0,
+      features: [],
+      notice: expect.stringContaining('could not be checked'),
+    });
+    expect(textOf(result)).toContain('could not be checked');
+    const ctx = createMockContext({ errors: ensemblQueryRegion.errors, signal: controller.signal });
+    await expect(
+      ensemblQueryRegion.handler(ensemblQueryRegion.input.parse(query), ctx),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(controller.signal.aborted).toBe(true);
+  });
+
+  it('combines SO and exact clinical matches before paging while preserving other types', async () => {
+    routeRegionInfo();
+    http.route({ match: OVERLAP, respond: Response.json(rows) });
+    const query = {
+      ...input,
+      clinical_significance: [' PATHOGENIC ', 'benign'],
+      consequence: 'missense_variant',
+      biotype: 'protein_coding',
+      max_results: 1,
+    };
+    const result = await runToolContract(ensemblQueryRegion, query);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 2,
+      nextOffset: 1,
+      features: [{ id: 'rs375874539', consequenceType: 'stop_gained' }],
+    });
+    expect(readMarkdownText(textOf(result))).toContain('stop_gained');
+    expect(textOf(result)).not.toContain('rs2');
+    expect(http.calls[0]?.request.url).toContain('biotype=protein_coding&so_term=missense_variant');
+    const second = await runToolContract(ensemblQueryRegion, { ...query, offset: 1 });
+    expect(second.structuredContent).toMatchObject({
+      totalCount: 2,
+      features: [{ id: geneRow.id }],
+    });
+    expect(textOf(second)).toContain(geneRow.id);
+    const past = await runToolContract(ensemblQueryRegion, { ...query, offset: 2 });
+    expect(past.structuredContent).toMatchObject({ totalCount: 2, features: [] });
+    expect(textOf(past)).toContain('No features on this page');
+  });
+});
 
 describe('ensembl_query_region upstream requests', () => {
   it('characterizes unfiltered empty-region guidance', async () => {
@@ -776,11 +964,22 @@ describe('ensembl_query_region upstream requests', () => {
       { species: 'homo_sapiens', region: '11:5227002-5227020', feature: [] },
     ],
     ['blank region (issue #22)', { species: 'homo_sapiens', region: '  ' }],
-    ['blank species (issue #22)', { species: '', region: '11:5227002-5227020' }],
+    ['whitespace species (issue #22)', { species: '\t', region: '11:5227002-5227020' }],
   ])('makes no upstream request for %s', async (_label, args) => {
     const result = await runToolContract(ensemblQueryRegion, args as never);
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('needs a species when the field is unset and the region has no prefix', async () => {
+    const result = await runToolContract(ensemblQueryRegion, {
+      species: '',
+      region: '11:5227002-5227020',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: -32007, data: { reason: 'missing_species' } },
+    });
     expect(http.calls).toHaveLength(0);
   });
 

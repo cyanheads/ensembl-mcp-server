@@ -99,6 +99,40 @@ const vep = [
 ];
 
 describe('VEP annotation preservation', () => {
+  it('keeps Select alleles ahead of Plus Clinical, then canonical and impact, before capping', async () => {
+    const rows = [
+      { transcript_id: 'other', impact: 'HIGH' },
+      { transcript_id: 'canonical', canonical: 1 },
+      { transcript_id: 'plus', mane_plus_clinical: 'NM_005572.4' },
+      { transcript_id: 'select', mane_select: 'NM_170707.4', variant_allele: 'A' },
+      { transcript_id: 'select', mane_select: 'NM_170707.4', variant_allele: 'G' },
+    ];
+    http.route({
+      match: () => true,
+      respond: () => Response.json([{ transcript_consequences: rows }]),
+    });
+    for (const cap of [0, 3, 1, 10]) {
+      const result = await runToolContract(ensemblPredictVariant, {
+        variant: 'rs334',
+        max_transcript_consequences: cap,
+      });
+      const expected = [
+        { transcriptId: 'select', variantAllele: 'A' },
+        { transcriptId: 'select', variantAllele: 'G' },
+        { transcriptId: 'plus', manePlusClinical: 'NM_005572.4' },
+        { transcriptId: 'canonical' },
+        { transcriptId: 'other' },
+      ];
+      expect(result.structuredContent).toMatchObject({
+        results: [
+          { transcriptConsequencesTotal: 5, transcriptConsequences: expected.slice(0, cap || 5) },
+        ],
+      });
+      const text = JSON.stringify(result.content);
+      expect(text.includes('MANE Plus Clinical')).toBe(cap !== 1);
+      expect(text.includes('NM_005572.4')).toBe(cap !== 1);
+    }
+  });
   it.each(['rs334', 'ENST00000366667.6:c.776T>C', '11:5227002:5227002:1/A'])(
     'retains annotations and requests options for %s',
     async (variant) => {
@@ -154,7 +188,12 @@ describe('VEP annotation preservation', () => {
       const vepCall = http.calls.find((c) => new URL(c.request.url).pathname.startsWith('/vep/'));
       expect(vepCall).toBeDefined();
       const query = new URL(vepCall!.request.url).searchParams;
-      expect(Object.fromEntries(query)).toEqual({ hgvs: '1', canonical: '1', mane: '1' });
+      expect(Object.fromEntries(query)).toEqual({
+        hgvs: '1',
+        canonical: '1',
+        mane: '1',
+        vcf_string: '1',
+      });
       const structured = result.structuredContent as {
         results: {
           transcriptConsequences: object[];
@@ -512,6 +551,104 @@ describe('VEP annotation preservation', () => {
 
 describe('lookup identity annotations', () => {
   it.each([
+    ['Superoxide dismutase [Cu-Zn] [Source:Gene;Acc:1]', 'Superoxide dismutase [Cu-Zn]'],
+    ['Na[+]/H[+] hydrogen exchanger 1', 'Na[+]/H[+] hydrogen exchanger 1'],
+    ['Poly [ADP-ribose] polymerase [Source:Gene]  ', 'Poly [ADP-ribose] polymerase'],
+    ['[Source:internal] suffix', '[Source:internal] suffix'],
+    ['tumor protein p53 [Source:HGNC Symbol;Acc:HGNC:11998]', 'tumor protein p53'],
+  ])('preserves the name in %s for tools and resources', async (description, expected) => {
+    const gene = { id: 'G', description };
+    http.route({
+      match: () => true,
+      respond: (req) => Response.json(req.method === 'POST' ? { G: gene } : gene),
+    });
+    for (const input of [{ id: 'G' }, { ids: ['G'] }]) {
+      const result = await runToolContract(ensemblLookupGene, input);
+      expect(result.structuredContent).toMatchObject(
+        'id' in input
+          ? { gene: { description: expected } }
+          : { batch: { succeeded: [{ description: expected }] } },
+      );
+      expect(
+        readMarkdownText(result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n')),
+      ).toContain(expected);
+    }
+    expect(
+      await ensemblGeneResource.handler(
+        { id: 'G' },
+        createMockContext({ errors: ensemblGeneResource.errors }),
+      ),
+    ).toMatchObject({ description: expected });
+  });
+
+  it('keeps exon order and separates translation span and length', async () => {
+    const transcript = {
+      id: 'T',
+      object_type: 'Transcript',
+      is_canonical: 1,
+      length: 2512,
+      MANE: [{ type: 'MANE_Select', refseq_match: 'NM_000546.6' }],
+      Exon: [
+        { id: 'E1', version: 2, start: 7687377, end: 7687490, strand: -1 },
+        { id: 'E2', version: 1.5, start: 7676521, end: 7676622, strand: -1 },
+      ],
+      Translation: { id: 'P', version: 4, start: 7669609, end: 7676594, length: 393 },
+    };
+    const noncoding = {
+      id: 'U',
+      object_type: 'Transcript',
+      Exon: [{ id: 'E3', start: 2, end: 8, strand: 1 }],
+    };
+    http.route({
+      match: () => true,
+      respond: (req) =>
+        Response.json(req.method === 'POST' ? { T: transcript, U: noncoding } : transcript),
+    });
+    const expected = {
+      id: 'T',
+      isCanonical: true,
+      lengthInBp: 2512,
+      maneSelect: 'NM_000546.6',
+      translation: { id: 'P', version: 4, start: 7669609, end: 7676594, length: 393 },
+      exons: [
+        { id: 'E1', version: 2, start: 7687377, end: 7687490, strand: -1 },
+        { id: 'E2', start: 7676521, end: 7676622, strand: -1 },
+      ],
+    };
+    for (const input of [{ id: 'T' }, { ids: ['T', 'U'] }]) {
+      const result = await runToolContract(ensemblLookupGene, {
+        ...input,
+        expand_transcripts: true,
+      });
+      if ('id' in input) expect(result.structuredContent).toEqual({ gene: expected });
+      else
+        expect(result.structuredContent).toMatchObject({
+          batch: { succeeded: [expected, { id: 'U', exons: [{ id: 'E3' }] }] },
+        });
+      const text = readMarkdownText(
+        result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'),
+      );
+      for (const value of [
+        'NM_000546.6',
+        '7669609',
+        '7676594',
+        '393',
+        '2512',
+        '7687377',
+        '7676521',
+        'E1',
+        'E2',
+      ])
+        expect(text).toContain(value);
+      expect(text.indexOf('E1')).toBeLessThan(text.indexOf('E2'));
+      expect(text).not.toContain('1.5');
+    }
+    const summary = await runToolContract(ensemblLookupGene, { id: 'T' });
+    expect(summary.structuredContent).toEqual({
+      gene: { id: 'T', isCanonical: true, lengthInBp: 2512 },
+    });
+  });
+  it.each([
     { id: 'ENSG00000139618' },
     { symbol: 'BRCA2' },
     { ids: ['ENSG00000139618'] },
@@ -525,7 +662,7 @@ describe('lookup identity annotations', () => {
           id: 'ENST00000380152',
           is_canonical: 1,
           MANE: [
-            { type: 'MANE_Plus_Clinical', refseq_match: 'WRONG' },
+            { type: 'MANE_Plus_Clinical', refseq_match: 'NM_005572.4' },
             { type: 'MANE_Select', refseq_match: 'NM_000059.4' },
           ],
         },
@@ -548,9 +685,11 @@ describe('lookup identity annotations', () => {
     };
     expect(structured.gene ?? structured.batch!.succeeded[0]).toMatchObject({
       canonicalTranscript: 'ENST00000380152.8',
-      transcripts: [{ maneSelect: 'NM_000059.4', isCanonical: true }],
+      transcripts: [
+        { maneSelect: 'NM_000059.4', manePlusClinical: 'NM_005572.4', isCanonical: true },
+      ],
     });
-    for (const value of ['ENST00000380152.8', 'NM_000059.4'])
+    for (const value of ['ENST00000380152.8', 'NM_000059.4', 'MANE Plus Clinical', 'NM_005572.4'])
       expect(JSON.stringify(result.content)).toContain(value);
     expect(JSON.stringify(result.content)).toContain('ENST00000380152 ★ canonical');
     expect(Object.fromEntries(new URL(http.calls[0]!.request.url).searchParams)).toEqual({

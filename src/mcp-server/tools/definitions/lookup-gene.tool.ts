@@ -14,6 +14,7 @@ import {
   retiredIdOf,
   retiredIdRecovery,
 } from '@/mcp-server/retired-id.js';
+import { parseSymbol } from '@/mcp-server/tools/normalize-punctuation.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import { UNKNOWN_SPECIES } from '@/services/ensembl/error-patterns.js';
@@ -23,6 +24,10 @@ import type { GeneRecord, OtherObject } from '@/services/ensembl/types.js';
 const DIRECT_MISS = /No valid lookup found for symbol/i;
 
 const TranscriptSummarySchema = z.object({
+  manePlusClinical: z
+    .string()
+    .optional()
+    .describe('MANE Plus Clinical RefSeq accession, when supplied.'),
   maneSelect: z
     .string()
     .optional()
@@ -45,6 +50,13 @@ const TranscriptSummarySchema = z.object({
   lengthInBp: z.number().optional().describe('Transcript length in base pairs.'),
 });
 
+const TranscriptPartSchema = z.object({
+  id: z.string().describe('Ensembl stable ID.'),
+  version: z.number().int().optional().describe('Resolved version, when available.'),
+  start: z.number().int().describe('First genomic base, 1-based inclusive.'),
+  end: z.number().int().describe('Last genomic base, 1-based inclusive.'),
+});
+
 const GeneRecordSchema = z.object({
   canonicalTranscript: z
     .string()
@@ -58,7 +70,7 @@ const GeneRecordSchema = z.object({
     .describe('Parent gene stable ID for a transcript-ID lookup. Absent for other object types.'),
   id: z
     .string()
-    .describe('Ensembl gene stable ID (ENSG…). Use this as input to other Ensembl tools.'),
+    .describe('Ensembl gene or transcript stable ID. Use this as input to other Ensembl tools.'),
   version: z
     .number()
     .int()
@@ -89,12 +101,34 @@ const GeneRecordSchema = z.object({
 });
 
 const GeneResultSchema = GeneRecordSchema.extend({
+  isCanonical: z
+    .boolean()
+    .optional()
+    .describe('Whether the queried transcript is canonical, when known.'),
+  lengthInBp: TranscriptSummarySchema.shape.lengthInBp,
+  maneSelect: TranscriptSummarySchema.shape.maneSelect,
+  manePlusClinical: TranscriptSummarySchema.shape.manePlusClinical,
+  translation: TranscriptPartSchema.extend({
+    length: z
+      .number()
+      .int()
+      .describe('Protein length in amino acids. The genomic span includes introns.'),
+  })
+    .optional()
+    .describe('Translation of the expanded transcript, when supplied.'),
+  exons: z
+    .array(
+      TranscriptPartSchema.extend({
+        strand: z.number().describe('Genomic strand (1 or -1).'),
+      }).describe('Exon with genomic coordinates.'),
+    )
+    .optional()
+    .describe('Exons in transcript order for an expanded transcript ID.'),
   matchedAlias: z
     .string()
     .optional()
     .describe(
-      'The submitted symbol, present when it matched a synonym or former symbol rather than the ' +
-        'current gene name; displayName holds the current name.',
+      'Submitted alias or former symbol. displayName holds the current name. Use ensembl_get_xrefs on the gene ID for synonyms on nomenclature or gene database rows.',
     ),
 });
 
@@ -221,7 +255,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
       .string()
       .optional()
       .describe(
-        'Gene symbol to look up (e.g. BRCA2, TP53, EGFR). ' +
+        'Gene symbol to look up (e.g. BRCA2, TP53, EGFR). Pasted dashes, minus signs and curly apostrophes are accepted. Use ASCII otherwise (PPARgamma). ' +
           'Species defaults to homo_sapiens; set species for other organisms. ' +
           'Case-insensitive in most species. A synonym or former symbol (HER2, TB1) resolves too; ' +
           'one shared by several genes returns ambiguous with the candidates instead of gene.',
@@ -264,7 +298,9 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
           .string()
           .trim()
           .min(1)
-          .describe('A gene symbol to resolve in this batch (e.g. BRCA2, TP53).'),
+          .describe(
+            'A gene symbol to resolve in this batch (e.g. BRCA2, TP53). Pasted dashes, minus signs and curly apostrophes are accepted. Other non-ASCII characters fail locally as not_found.',
+          ),
       )
       .max(1000)
       .optional()
@@ -280,7 +316,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
       .boolean()
       .default(false)
       .describe(
-        'When true, include the full transcript list in the response. Each transcript has its ID, version (when supplied), biotype, canonical flag, and coordinates. Default is false to keep responses compact.',
+        'For genes, include transcript summaries with IDs, available versions, biotypes, canonical flags, coordinates and MANE accessions. For a transcript ID, include its exons in transcript order, translation and MANE accessions when available. Default false.',
       ),
   }),
   output: z.object({
@@ -429,14 +465,13 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
     if (input.symbols?.length) {
       const speciesStr = input.species?.trim() || 'homo_sapiens';
       const distinct = [...new Set(input.symbols)];
-      const symbols = distinct.slice(0, 20);
+      // Apply the cap to submitted spellings. Only upstream work shares normalized keys.
+      const queries = distinct.slice(0, 20).map((query) => ({ query, ...parseSymbol(query) }));
+      const symbols = [...new Set(queries.flatMap((q) => ('symbol' in q ? [q.symbol] : [])))];
       const omitted = distinct.slice(20);
-      const direct = await service.lookupSymbolsBatch(
-        symbols,
-        speciesStr,
-        input.expand_transcripts,
-        ctx,
-      );
+      const direct = symbols.length
+        ? await service.lookupSymbolsBatch(symbols, speciesStr, input.expand_transcripts, ctx)
+        : new Map<string, GeneRecord>();
       const misses = symbols.filter((s) => !direct.has(s));
       // Ensembl answers an unknown species with the same {} as an all-miss batch, so when
       // nothing resolved, the first miss's xref request runs alone as the species check.
@@ -463,9 +498,14 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
 
       const succeeded: SucceededItem[] = [];
       const failed: FailedItem[] = [];
-      for (const symbol of symbols) {
-        const gene = direct.get(symbol);
-        const alias = aliases?.get(symbol);
+      for (const item of queries) {
+        if ('error' in item) {
+          failed.push({ ...item, reason: 'not_found' });
+          continue;
+        }
+        const symbol = item.query;
+        const gene = direct.get(item.symbol);
+        const alias = aliases?.get(item.symbol);
         if (gene) {
           succeeded.push({ query: symbol, ...gene });
         } else if (alias?.kind === 'gene') {
@@ -504,9 +544,13 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
     // --- Single symbol ---
     if (input.symbol?.trim()) {
       const symbol = input.symbol.trim();
+      const parsed = parseSymbol(symbol);
+      if ('error' in parsed) {
+        throw ctx.fail('not_found', parsed.error, { recovery: { hint: parsed.recovery } });
+      }
       const speciesStr = input.species?.trim() || 'homo_sapiens';
       const gene = await service
-        .lookupGene(symbol, speciesStr, input.expand_transcripts, ctx)
+        .lookupGene(parsed.symbol, speciesStr, input.expand_transcripts, ctx)
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           if (DIRECT_MISS.test(msg)) return;
@@ -524,8 +568,13 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
       if (gene) return { gene };
 
       const alias = (
-        await service.resolveSymbolAliases([symbol], speciesStr, input.expand_transcripts, ctx)
-      ).get(symbol);
+        await service.resolveSymbolAliases(
+          [parsed.symbol],
+          speciesStr,
+          input.expand_transcripts,
+          ctx,
+        )
+      ).get(parsed.symbol);
       // Alone, an unanswered lookup is the whole call's answer, so it fails as itself.
       if (alias?.kind === 'unavailable') throw alias.error;
       if (alias?.kind === 'gene') return { gene: { ...alias.gene, matchedAlias: symbol } };
@@ -602,6 +651,26 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
         lines.push(`**Strand:** ${g.strand}${strandLabel}`);
       }
       if (g.assemblyName) lines.push(`**Assembly:** ${escapeMarkdownInline(g.assemblyName)}`);
+      if (g.isCanonical != null) lines.push(`**Canonical:** ${g.isCanonical}`);
+      if (g.lengthInBp != null) lines.push(`**Transcript length:** ${g.lengthInBp} bp`);
+      if (g.maneSelect) lines.push(`**MANE Select:** ${escapeMarkdownInline(g.maneSelect)}`);
+      if (g.manePlusClinical)
+        lines.push(`**MANE Plus Clinical:** ${escapeMarkdownInline(g.manePlusClinical)}`);
+      if (g.translation) {
+        const { id, version, start, end, length } = g.translation;
+        lines.push(
+          `**Translation:** ${escapeMarkdownInline(id)}${version != null ? ` (version ${version})` : ''} | ${start}-${end} | ${length} aa`,
+        );
+      }
+      if (g.exons) {
+        lines.push(`\n**Exons (${g.exons.length}) in transcript order:**`);
+        for (const { id, version, start, end, strand } of g.exons) {
+          lines.push(
+            `- ${escapeMarkdownInline(id)}${version != null ? ` (version ${version})` : ''} | ${start}-${end}:${strand}`,
+          );
+        }
+        lines.push('');
+      }
       if (g.transcripts?.length) {
         lines.push(`\n**Transcripts (${g.transcripts.length}):**`);
         for (const t of g.transcripts) {
@@ -613,7 +682,7 @@ export const ensemblLookupGene = tool('ensembl_lookup_gene', {
               : '';
           const len = t.lengthInBp != null ? ` ${t.lengthInBp}bp` : '';
           lines.push(
-            `- ${escapeMarkdownInline(t.id)}${t.displayName ? ` (${escapeMarkdownInline(t.displayName)})` : ''}${canon}${ver}${t.maneSelect ? ` | MANE Select: ${escapeMarkdownInline(t.maneSelect)}` : ''}${t.biotype ? ` [${escapeMarkdownInline(t.biotype)}]` : ''}${loc}${len}`,
+            `- ${escapeMarkdownInline(t.id)}${t.displayName ? ` (${escapeMarkdownInline(t.displayName)})` : ''}${canon}${ver}${t.maneSelect ? ` | MANE Select: ${escapeMarkdownInline(t.maneSelect)}` : ''}${t.manePlusClinical ? ` | MANE Plus Clinical: ${escapeMarkdownInline(t.manePlusClinical)}` : ''}${t.biotype ? ` [${escapeMarkdownInline(t.biotype)}]` : ''}${loc}${len}`,
           );
         }
       }

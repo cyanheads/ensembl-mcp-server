@@ -19,6 +19,17 @@ import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import type { ExternalDbMatch } from '@/services/ensembl/types.js';
 
 const XrefEntrySchema = z.object({
+  synonyms: z
+    .array(z.string())
+    .optional()
+    .describe('Alternative names in source order, omitted when none are listed.'),
+  occurrenceCount: z
+    .number()
+    .int()
+    .optional()
+    .describe(
+      'Number of identical rows in the all_levels response, only when repeated. Ensembl does not identify the owning objects.',
+    ),
   dbname: z
     .string()
     .optional()
@@ -95,7 +106,7 @@ function dbnameEmptyNotice(
 export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
   title: 'Get Cross-Database References',
   description:
-    "Retrieve cross-database references for a gene or feature — HGNC, UniProt, EntrezGene, OMIM, RefSeq, Reactome, and others. Returns each xref with its database name, primary ID, display ID, and description, plus how Ensembl assigned it (infoType, infoText) and its evidence codes (linkageTypes, such as GO evidence codes) when supplied. By default only the requested object level is queried; all_levels=true includes transcript and translation references for a gene. The dbname filter narrows this scope. IDs returned here chain onward: a Uniprot/SWISSPROT accession to UniProt (protein function) and PubChem (bioassays against the protein), MIM_GENE to OMIM (disease), Reactome_gene and Reactome to Reactome (pathways), and PDB to structure sources. Requires an Ensembl stable ID — use ensembl_lookup_gene to get the ENSG… ID first. Common dbname values: HGNC, Uniprot_gn, Uniprot/SWISSPROT (reviewed UniProt accession, held on the translation: use all_levels=true from a gene or transcript), EntrezGene, MIM_GENE, RefSeq_mRNA, RefSeq_peptide, Reactome_gene (gene pathways), Reactome (translation pathways), GO (Gene Ontology), ChEMBL. Cross-references keep Ensembl's own order (gene-level entries first, then transcript and translation entries) and are returned max_results at a time (default 25, at most 5,000 per page); totalCount reports every match, and when more follow, nextOffset is the offset for the next page.",
+    "Retrieve cross-database references for a gene or feature — HGNC, UniProt, EntrezGene, OMIM, RefSeq, Reactome, and others. Returns each xref with its database name, primary ID, display ID, and description, plus how Ensembl assigned it (infoType, infoText) and its evidence codes (linkageTypes, such as GO evidence codes) when supplied. For gene aliases, check nomenclature or gene database rows (HGNC, MGI, ZFIN_ID) for synonyms. By default only the requested object level is queried; all_levels=true includes transcript and translation references for a gene and collapses identical rows before paging, with occurrenceCount on repeats. The dbname filter narrows this scope. IDs returned here chain onward: a Uniprot/SWISSPROT accession to UniProt (protein function) and PubChem (bioassays against the protein), MIM_GENE to OMIM (disease), Reactome_gene and Reactome to Reactome (pathways), and PDB to structure sources. Requires an Ensembl stable ID — use ensembl_lookup_gene to get the ENSG… ID first. Common dbname values: HGNC, Uniprot_gn, Uniprot/SWISSPROT (reviewed UniProt accession, held on the translation: use all_levels=true from a gene or transcript), EntrezGene, MIM_GENE, RefSeq_mRNA, RefSeq_peptide, Reactome_gene (gene pathways), Reactome (translation pathways), GO (Gene Ontology), ChEMBL. Cross-references keep Ensembl's own order (gene-level entries first, then transcript and translation entries) and are returned max_results at a time (default 25, at most 5,000 per page); totalCount reports every match, and when more follow, nextOffset is the offset for the next page.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     id: z
@@ -115,8 +126,7 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
       .boolean()
       .default(false)
       .describe(
-        'Include references on child objects: a gene includes its transcripts and translations. ' +
-          'Default false queries only the requested object level, independently of dbname.',
+        'Include child references (transcripts and translations for a gene). Identical rows count once with occurrenceCount on repeats. Default false queries only the requested object level, independently of dbname.',
       ),
     max_results: cappedMaxResultsSchema('cross-references'),
     offset: z
@@ -141,7 +151,7 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
     totalCount: z
       .number()
       .describe(
-        'Total number of matching cross-references before offset and max_results. Exceeds the returned xrefs count when the list was paged.',
+        'Total number of matching cross-references after collapsing exact repeats for all_levels=true and before offset and max_results. Exceeds the returned xrefs count when the list was paged.',
       ),
     nextOffset: z
       .number()
@@ -229,6 +239,18 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
     const match =
       dbname && xrefs.length === 0 ? await service.matchExternalDb(dbname, ctx) : undefined;
     if (match?.kind === 'mapped') xrefs = await query(match.name);
+
+    if (input.all_levels) {
+      // normalizeXref emits fields in a fixed order. Keep evidence and synonym order in the key.
+      const distinct = new Map<string, (typeof xrefs)[number]>();
+      for (const row of xrefs) {
+        const key = JSON.stringify(row);
+        const first = distinct.get(key);
+        if (first) first.occurrenceCount = (first.occurrenceCount ?? 1) + 1;
+        else distinct.set(key, { ...row });
+      }
+      xrefs = [...distinct.values()];
+    }
 
     // 0 or a value above the cap asks for as many cross-references as one page holds.
     // Strict mode rejects a value above the cap at the schema, so only 0 is clamped there.
@@ -352,6 +374,8 @@ export const ensemblGetXrefs = tool('ensembl_get_xrefs', {
           x.linkageTypes && `evidence ${x.linkageTypes.map(escapeMarkdownInline).join(', ')}`,
         ].filter(Boolean);
         if (provenance.length) line += ` [${provenance.join('; ')}]`;
+        if (x.synonyms) line += ` | Synonyms: ${x.synonyms.map(escapeMarkdownInline).join(', ')}`;
+        if (x.occurrenceCount) line += ` | ${x.occurrenceCount} occurrences`;
         lines.push(line);
       }
       lines.push('');

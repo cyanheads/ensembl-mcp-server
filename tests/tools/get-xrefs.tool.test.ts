@@ -1465,6 +1465,53 @@ describe('ensemblGetXrefs wildcard dbname rejection (issue #83)', () => {
     }
   }
 
+  it('counts only identical rows before paging, keeping synonyms and provenance', async () => {
+    const base = { ...capturedHgnc[0], synonyms: ['LFS1', 'P[53]*'] };
+    const rows = [
+      base,
+      { ...base, synonyms: ['p53'] },
+      base,
+      { ...base, info_type: 'PROJECTION' },
+      { ...base, linkage_types: ['IDA'] },
+      { ...base, linkage_types: ['IEA'] },
+      base,
+    ];
+    await withRealService(
+      () => Response.json(rows),
+      async () => {
+        const query = { id: 'ENSG00000141510', dbname: 'HGNC', max_results: 2 };
+        const normal = await runToolContract(ensemblGetXrefs, query);
+        expect(normal.structuredContent).toMatchObject({
+          totalCount: 7,
+          xrefs: [{ synonyms: ['LFS1', 'P[53]*'] }, { synonyms: ['p53'] }],
+        });
+        const page = (offset: number) =>
+          runToolContract(ensemblGetXrefs, { ...query, all_levels: true, offset });
+        const first = await page(0);
+        expect(first.structuredContent).toMatchObject({
+          totalCount: 5,
+          nextOffset: 2,
+          xrefs: [{ occurrenceCount: 3, synonyms: ['LFS1', 'P[53]*'] }, { synonyms: ['p53'] }],
+        });
+        const text = readMarkdownText(contentText(first));
+        expect(text).toContain('P[53]*');
+        expect(text).toContain('3 occurrences');
+        const second = await page(2);
+        expect(second.structuredContent).toMatchObject({
+          totalCount: 5,
+          nextOffset: 4,
+          xrefs: [{ infoType: 'PROJECTION' }, { linkageTypes: ['IDA'] }],
+        });
+        expect(JSON.stringify(second.structuredContent)).not.toContain('occurrenceCount');
+        expect((await page(4)).structuredContent).toMatchObject({
+          totalCount: 5,
+          xrefs: [{ linkageTypes: ['IEA'] }],
+        });
+        expect((await page(5)).structuredContent).toMatchObject({ totalCount: 5, xrefs: [] });
+      },
+    );
+  });
+
   it('characterizes the tools/list dbname schema as an unconstrained optional string', () => {
     const schema = ensemblGetXrefs.input['~standard'].jsonSchema.input({
       target: 'draft-2020-12',

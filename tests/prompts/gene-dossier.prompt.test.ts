@@ -124,10 +124,10 @@ describe('ensemblGeneDossierPrompt', () => {
       ['rattus_norvegicus', '"mus_musculus", "homo_sapiens", "danio_rerio"'],
       ['danio_rerio', '"mus_musculus", "rattus_norvegicus", "homo_sapiens"'],
       ['drosophila_melanogaster', '"mus_musculus", "rattus_norvegicus", "danio_rerio"'],
-    ])('step 5 queries one target_species per model organism from %s', async (species, targets) => {
+    ])('step 5 queries all model organisms from %s together', async (species, targets) => {
       const step5 = step(await generateText(species), 5);
       expect(step5).toContain(
-        `species="${species}", type="orthologues", and target_species set to each of ${targets} in turn.`,
+        `species="${species}", type="orthologues", target_species=[${targets}], and max_results=0.`,
       );
     });
 
@@ -137,7 +137,7 @@ describe('ensemblGeneDossierPrompt', () => {
       expect(step5).toContain(
         'When type is ortholog_one2many or ortholog_many2many, the gene has several orthologs in that species: report every row for it',
       );
-      expect(step5).toContain('repeat that call with max_results=0');
+      expect(step5).toContain('rejected targets');
     });
 
     it('step 6 reads gene-level IDs from the gene and Swiss-Prot from the canonical transcript', async () => {

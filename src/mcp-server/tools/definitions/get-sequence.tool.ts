@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retired-id.js';
+import { normalizePunctuation } from '@/mcp-server/tools/normalize-punctuation.js';
 import {
   ASSEMBLY_NAMES,
   clippedRegionNotice,
@@ -26,6 +27,7 @@ import {
   zeroEndMessage,
 } from '@/mcp-server/tools/region-grammar.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
+import { unknownBasesNotice } from '@/mcp-server/tools/unknown-bases.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
 import { RETRY_HINT, UNKNOWN_SPECIES } from '@/services/ensembl/error-patterns.js';
 import type { IdSequenceOptions, SequenceRecord } from '@/services/ensembl/types.js';
@@ -62,7 +64,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
         'Ensembl stable ID (ENSG…, ENST…, ENSP…, ENSE…) or a genomic region for region mode — an id ' +
           'containing a colon is a region. A version suffix on a stable ID (ENST00000380152.8) is ' +
           'dropped before the request; the resolved version is returned in version when Ensembl supplies one. ' +
-          'Region accepts species:chr:start-end ' +
+          'Regions accept pasted dashes, minus signs and curly apostrophes. Use species:chr:start-end ' +
           '(e.g. homo_sapiens:13:32315086-32400268) or a bare chr:start-end ' +
           '(e.g. 13:32315086-32400268) when the species field is set. Coordinates are 1-based whole ' +
           'numbers (end at least 1); start..end works as well as start-end, and a :1 or :-1 suffix picks the ' +
@@ -101,7 +103,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       .max(100)
       .optional()
       .describe(
-        `Genome assembly a region id is on, for coordinates from an older reference (e.g. GRCh37 or hg19). Omit it, or give the species default (GRCh38 for human), to read the region on the default assembly. ${ASSEMBLY_NAMES} The returned id names the assembly served (chromosome:GRCh37:…). Unused for stable IDs, whose sequence Ensembl serves on the default assembly; notice says so.`,
+        `Genome assembly a region id is on, for coordinates from an older reference (e.g. GRCh37 or hg19). Omit it, or give the species default (GRCh38 for human), to read the region on the default assembly. ${ASSEMBLY_NAMES} For non-default assemblies, notice reports unknown bases and their alignment to the default when available, except with hard masking. The returned id names the assembly served (chromosome:GRCh37:…). Unused for stable IDs, whose sequence Ensembl serves on the default assembly; notice says so.`,
       ),
     expand_5prime: z
       .number()
@@ -203,7 +205,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
       .describe(
         'Guidance about the returned sequence: an assembly name read as another (hg19 as GRCh37) ' +
           'or unused for a stable ID, a mask that was not applied and why, clipped region ' +
-          'bounds, N padding from flank expansion past sequence-region bounds, how to continue when ' +
+          'bounds, unknown bases on another assembly, N padding from flank expansion past sequence-region bounds, how to continue when ' +
           'truncated, or why the window is empty when the offset is past the end.',
       ),
   },
@@ -274,7 +276,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     {
       reason: 'invalid_assembly',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'For a region id, the species has no listed assembly matching the name, even after resolving a UCSC alias (hg19/hg38 or mm10/mm39) or dropping a patch suffix. Also applies to hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.',
+      when: 'For a region id, the species has no listed assembly matching the name, even after resolving a UCSC alias or dropping a patch suffix. Also applies to hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.',
       recovery:
         'Name an assembly the error message lists for the species (human: GRCh38, GRCh37, ' +
         'NCBI36, NCBI35, NCBI34), or omit assembly for the default. GRCh37 MT is the rCRS, so ' +
@@ -303,6 +305,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     const service = getEnsemblService();
 
     let resolved: SequenceRecord;
+    let defaultAssembly: string | undefined;
     let regionContext: { parsed: ParsedRegion; species: string; assembly?: string } | undefined;
     // How a requested assembly was read, or that a stable ID left it unused: the notice's first fragment.
     let assemblyNotice: string | undefined;
@@ -312,7 +315,7 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
     // Stable IDs never contain a colon, so an id with one is region input, and the
     // grammar decides whether it carries a species prefix.
     if (input.id.includes(':')) {
-      const parsed = parseRegion(input.id);
+      const parsed = parseRegion(normalizePunctuation(input.id));
       if (!parsed) {
         throw ctx.fail(
           'invalid_region',
@@ -359,7 +362,10 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
         const choice = resolveAssembly(requestedAssembly, names, species, parsed.chromosome);
         if (choice.kind === 'invalid') throw ctx.fail('invalid_assembly', choice.message);
         assemblyNotice = choice.notice;
-        if (choice.kind === 'other') assembly = choice.name;
+        if (choice.kind === 'other') {
+          assembly = choice.name;
+          defaultAssembly = names.defaultName;
+        }
       }
       if (isMitochondrionAlias(parsed.chromosome)) {
         const check = await service
@@ -563,6 +569,40 @@ export const ensemblGetSequence = tool('ensembl_get_sequence', {
         ...(regionLength !== undefined && { regionLength }),
       });
       if (padNotice) fragments.push(padNotice);
+
+      if (regionContext?.assembly && defaultAssembly && mask !== 'hard') {
+        const { species, assembly } = regionContext;
+        const target = defaultAssembly;
+        const start = desc.start + leftOverflow;
+        const end = desc.end - rightOverflow;
+        if (
+          desc.end - desc.start + 1 !== resolved.seq.length ||
+          desc.strand === 0 ||
+          (regionLength === undefined && highFlank > 0 && highOutermost?.toUpperCase() === 'N')
+        ) {
+          if (/[Nn]/.test(resolved.seq.slice(leadingN, resolved.seq.length - trailingN))) {
+            fragments.push(
+              `Ensembl returned N on ${assembly}. The bounds of unknown bases and their alignment to ${target} could not be checked.`,
+            );
+          }
+        } else {
+          const notice = await unknownBasesNotice(resolved.seq, desc, start, end, target, () =>
+            service.mapRegion(
+              species,
+              assembly,
+              { chromosome: desc.name, start: String(start), end: String(end) },
+              target,
+              ctx,
+              { sideRead: true },
+            ),
+          );
+          if (notice) fragments.push(notice);
+        }
+      }
+    } else if (regionContext?.assembly && mask !== 'hard' && /[Nn]/.test(resolved.seq)) {
+      fragments.push(
+        `Ensembl returned N on ${regionContext.assembly}. The coordinates of unknown bases and their alignment to ${defaultAssembly} could not be checked.`,
+      );
     }
 
     // The window is a post-fetch slice of the resolved sequence, so it indexes past any

@@ -5,16 +5,10 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { normalizePunctuation } from '@/mcp-server/tools/normalize-punctuation.js';
 import { pageOf, pastEndNotice } from '@/mcp-server/tools/paging.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
-
-const DIVISION_VALUES = [
-  'EnsemblVertebrates',
-  'EnsemblPlants',
-  'EnsemblFungi',
-  'EnsemblMetazoa',
-  'EnsemblProtists',
-] as const;
+import { DIVISION_VALUES } from '@/services/ensembl/types.js';
 
 const SpeciesItemSchema = z.object({
   name: z
@@ -58,7 +52,7 @@ export const ensemblListSpecies = tool('ensembl_list_species', {
       .optional()
       .describe(
         'Case-insensitive substring filter applied locally after fetching. ' +
-          'Matches against species name, display name, and common name. ' +
+          'Matches against species name, display name, and common name. Pasted dashes, minus signs and curly apostrophes are accepted. ' +
           'Example: "sapiens" matches homo_sapiens; "mouse" matches mus_musculus.',
       ),
     max_results: z
@@ -134,7 +128,7 @@ export const ensemblListSpecies = tool('ensembl_list_species', {
     let species = await service.listSpecies(input.division, ctx);
 
     if (input.nameContains?.trim()) {
-      const q = input.nameContains.toLowerCase();
+      const q = normalizePunctuation(input.nameContains).toLowerCase();
       const tokens = q.split(/\s+/).filter(Boolean);
       species = species.filter((s) => {
         const hay = [s.name, s.displayName, s.commonName].filter(Boolean).join(' ').toLowerCase();

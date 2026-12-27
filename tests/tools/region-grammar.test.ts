@@ -269,6 +269,7 @@ describe('assembly names (issue #100)', () => {
     versions: ['GRCh38', 'GRCh37', 'NCBI36', 'NCBI35', 'NCBI34'],
   };
   const MOUSE = { defaultName: 'GRCm39', versions: ['GRCm39', 'GRCm38', 'NCBIM37'] };
+  const FISH = { defaultName: 'GRCz11', versions: ['GRCz11', 'GRCz10', 'Zv9'] };
   const CHICKEN = {
     defaultName: 'bGalGal1.mat.broiler.GRCg7b',
     versions: ['bGalGal1.mat.broiler.GRCg7b'],
@@ -318,7 +319,7 @@ describe('assembly names (issue #100)', () => {
     (chr) => {
       expect(resolveAssembly('hg19', HUMAN, 'homo_sapiens', chr)).toEqual({
         kind: 'invalid',
-        message: `Assembly hg19 cannot be read for ${chr}: hg19's chrM (16,571 bp) is a different mitochondrial sequence from GRCh37's MT (16,569 bp, the rCRS), the only mitochondrion Ensembl serves, so hg19 chrM positions name other bases there.`,
+        message: `Assembly hg19 cannot be read for ${chr}: hg19's chrM (16,571 bp) is a different mitochondrial sequence from GRCh37's MT (16,569 bp, the rCRS), so hg19 chrM positions name other bases there.`,
       });
     },
   );
@@ -336,6 +337,33 @@ describe('assembly names (issue #100)', () => {
     });
   });
 
+  it.each([
+    ['hG18', HUMAN, 'NCBI36', 'other'],
+    ['HG17', HUMAN, 'NCBI35', 'other'],
+    ['mm9', MOUSE, 'NCBIM37', 'other'],
+    ['DaNrEr11', FISH, 'GRCz11', 'default'],
+    ['danRer10', FISH, 'GRCz10', 'other'],
+    ['DANRER7', FISH, 'Zv9', 'other'],
+  ] as const)('resolves %s only for listed assemblies', (alias, names, name, kind) => {
+    expect(resolveAssembly(alias, names, 'species', '1')).toEqual({
+      kind,
+      name,
+      notice: UCSC(alias, name),
+    });
+    expect(resolveAssembly(alias, CHICKEN, 'gallus_gallus', '1').kind).toBe('invalid');
+  });
+
+  it.each(['rn6', 'rn7'])('refuses unlisted %s', (alias) => {
+    expect(
+      resolveAssembly(
+        alias,
+        { defaultName: 'GRCr8', versions: ['GRCr8'] },
+        'rattus_norvegicus',
+        '1',
+      ).kind,
+    ).toBe('invalid');
+  });
+
   it('only suggests mouse aliases for listed assemblies', () => {
     const only39 = { defaultName: 'GRCm39', versions: ['GRCm39'] };
     expect(resolveAssembly('mm10', only39, 'mus_musculus', '12')).toEqual({
@@ -349,7 +377,7 @@ describe('assembly names (issue #100)', () => {
     const choice = resolveAssembly(alias, HUMAN, 'homo_sapiens', '1');
     expect(choice).toEqual({
       kind: 'invalid',
-      message: `Assembly "${alias}" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38; a patch suffix such as .p13 is dropped.`,
+      message: `Assembly "${alias}" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38 and hg18 for NCBI36 and hg17 for NCBI35; a patch suffix such as .p13 is dropped.`,
     });
   });
 
@@ -365,7 +393,7 @@ describe('assembly names (issue #100)', () => {
       'T2T-CHM13',
       HUMAN,
       'homo_sapiens',
-      'Assembly "T2T-CHM13" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38; a patch suffix such as .p13 is dropped.',
+      'Assembly "T2T-CHM13" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38 and hg18 for NCBI36 and hg17 for NCBI35; a patch suffix such as .p13 is dropped.',
     ],
     [
       'GRCg6a',
@@ -377,13 +405,13 @@ describe('assembly names (issue #100)', () => {
       'hg19',
       MOUSE,
       'mus_musculus',
-      'Assembly "hg19" is not one Ensembl serves mus_musculus coordinates on. Name one of GRCm39 (the default), GRCm38, NCBIM37, or mm10 for GRCm38 and mm39 for GRCm39; a patch suffix such as .p13 is dropped.',
+      'Assembly "hg19" is not one Ensembl serves mus_musculus coordinates on. Name one of GRCm39 (the default), GRCm38, NCBIM37, or mm10 for GRCm38 and mm39 for GRCm39 and mm9 for NCBIM37; a patch suffix such as .p13 is dropped.',
     ],
     [
       'GRCh39.p1',
       HUMAN,
       'homo_sapiens',
-      'Assembly "GRCh39.p1" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38; a patch suffix such as .p13 is dropped.',
+      'Assembly "GRCh39.p1" is not one Ensembl serves homo_sapiens coordinates on. Name one of GRCh38 (the default), GRCh37, NCBI36, NCBI35, NCBI34, or hg19 for GRCh37 and hg38 for GRCh38 and hg18 for NCBI36 and hg17 for NCBI35; a patch suffix such as .p13 is dropped.',
     ],
   ] as const)(
     'refuses %s, listing what the species takes',

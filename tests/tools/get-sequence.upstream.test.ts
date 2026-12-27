@@ -1041,17 +1041,17 @@ describe('ensembl_get_sequence stable-ID error classification (issue #28)', () =
       match: SEQUENCE_ID,
       respond: () => Response.json({ error: `Could not process ${echo}` }, { status: 400 }),
     });
-    const started = performance.now();
+    const started = process.threadCpuUsage();
     const result = await runToolContract(ensemblGetSequence, { id: 'ENSG00000139618' });
-    const elapsed = performance.now() - started;
+    const elapsed = process.threadCpuUsage(started);
     expect(result.isError).toBe(true);
     // An unrecognized 400 envelope is a ValidationError that passes through without a declared reason.
     expect(result.structuredContent).toMatchObject({ error: { code: -32007 } });
     expect(
       (result.structuredContent as { error: { data?: { reason?: string } } }).error.data?.reason,
     ).toBeUndefined();
-    // The backtracking pattern took over a second here; a linear scan takes milliseconds.
-    expect(elapsed).toBeLessThan(250);
+    // Count the classifier's CPU time, excluding time descheduled on a busy host.
+    expect(elapsed.user + elapsed.system).toBeLessThan(250_000);
   });
 });
 
@@ -2144,6 +2144,55 @@ describe('ensembl_get_sequence on another assembly (issue #100)', () => {
   };
   const BRAF_REGION = encodeURIComponent('7:140453130-140453140');
 
+  const map = /^https:\/\/rest\.ensembl\.org\/map\//;
+  const uncertain = { id: 'homo_sapiens:17:7512445-7512504', assembly: 'NCBI36' };
+  const unknownBases = { id: 'chromosome:NCBI36:17:7512445:7512504:1', seq: 'N'.repeat(60) };
+
+  it('retains masked N windows on non-default assemblies without reading a map', async () => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: Response.json(HUMAN_ASSEMBLY) },
+      { match: SEQUENCE_REGION, respond: Response.json(unknownBases) },
+    );
+    const result = await runToolContract(ensemblGetSequence, {
+      ...uncertain,
+      mask: 'hard',
+      max_length: 5,
+    });
+    expect(result.structuredContent).toMatchObject({ seq: 'NNNNN', nextOffset: 5, length: 60 });
+    expect(textOf(result)).toContain('NNNNN');
+    expect(urls()).toHaveLength(2);
+  });
+
+  it('reports aligned unknown bases on the full sequence before windowing', async () => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: Response.json(HUMAN_ASSEMBLY) },
+      { match: SEQUENCE_REGION, respond: Response.json(unknownBases) },
+      {
+        match: map,
+        respond: Response.json({
+          mappings: [
+            {
+              original: { seq_region_name: '17', start: 7512445, end: 7512504, strand: 1 },
+              mapped: { seq_region_name: '17', start: 7668402, end: 7668461, strand: 1 },
+            },
+          ],
+        }),
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, { ...uncertain, max_length: 5 });
+    expect(result.structuredContent).toMatchObject({ seq: 'NNNNN', nextOffset: 5, length: 60 });
+    for (const message of [
+      '60 unknown bases',
+      '17:7668402-7668461',
+      'without assembly',
+      'Showing 5',
+    ]) {
+      expect(noticeOf(result)).toContain(message);
+      expect(readMarkdownText(textOf(result))).toContain(message);
+    }
+    expect(urls().at(-1)).toBe('/map/homo_sapiens/NCBI36/17%3A7512445..7512504/GRCh38');
+  });
+
   it.each([
     [
       'MM10',
@@ -2181,6 +2230,133 @@ describe('ensembl_get_sequence on another assembly (issue #100)', () => {
       '/info/assembly/mus_musculus',
       `/sequence/region/mus_musculus/${encodeURIComponent(id)}${query}`,
     ]);
+  });
+
+  it('distinguishes reverse-strand mixed spans after clipping and expansion, excluding padding', async () => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: Response.json(HUMAN_ASSEMBLY) },
+      {
+        match: SEQUENCE_REGION,
+        respond: Response.json({ id: 'chromosome:NCBI36:17:-1:8:-1', seq: 'NnCNCANNNN' }),
+      },
+      {
+        match: map,
+        respond: Response.json({
+          mappings: [
+            {
+              original: { seq_region_name: '17', start: 5, end: 8, strand: 1 },
+              mapped: { seq_region_name: '3', start: 10, end: 13, strand: -1 },
+            },
+            {
+              original: { seq_region_name: '17', start: 1, end: 2, strand: 1 },
+              mapped: { seq_region_name: '2', start: 51, end: 52, strand: 1 },
+            },
+          ],
+        }),
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, {
+      id: 'homo_sapiens:17:0..8:-1',
+      assembly: 'hG18',
+      mask: 'soft',
+      expand_3prime: 2,
+      offset: 10,
+    });
+    expect(result.structuredContent).toMatchObject({ seq: '', length: 10 });
+    for (const message of [
+      'Read assembly hG18 as NCBI36',
+      'clipped',
+      '2 trailing N',
+      '5 unknown bases',
+      '17:1-2 to 2:51-52:-1',
+      '17:7-8 to 3:10-11',
+      '17:5-5 to 3:13-13',
+      'offset 10',
+    ]) {
+      expect(noticeOf(result)).toContain(message);
+      expect(readMarkdownText(textOf(result))).toContain(message);
+    }
+    expect(urls().at(-1)).toBe('/map/homo_sapiens/NCBI36/17%3A1..8/GRCh38');
+  });
+
+  it('keeps unaligned Ns distinct from aligned Ns without inferring their cause', async () => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: Response.json(HUMAN_ASSEMBLY) },
+      { match: SEQUENCE_REGION, respond: Response.json(unknownBases) },
+      {
+        match: map,
+        respond: Response.json({
+          mappings: [
+            {
+              original: { seq_region_name: '17', start: 7512445, end: 7512449, strand: 1 },
+              mapped: { seq_region_name: '17', start: 7668402, end: 7668406, strand: 1 },
+            },
+          ],
+        }),
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, uncertain);
+    for (const message of [
+      '17:7512445-7512449 to 17:7668402-7668406',
+      'do not align to GRCh38: 17:7512450-7512504',
+      'cause is unknown',
+    ]) {
+      expect(noticeOf(result)).toContain(message);
+      expect(readMarkdownText(textOf(result))).toContain(message);
+    }
+  });
+
+  it('skips the map for padding alone and for a default assembly', async () => {
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: Response.json(HUMAN_ASSEMBLY) },
+      {
+        match: SEQUENCE_REGION,
+        once: true,
+        respond: Response.json({ id: 'chromosome:NCBI36:17:0:3:1', seq: 'NACC' }),
+      },
+      {
+        match: SEQUENCE_REGION,
+        respond: Response.json({ id: 'chromosome:GRCh38:17:1:3:1', seq: 'NNN' }),
+      },
+    );
+    const id = 'homo_sapiens:17:1-3';
+    const padded = await runToolContract(ensemblGetSequence, {
+      id,
+      assembly: 'NCBI36',
+      expand_5prime: 1,
+    });
+    expect(noticeOf(padded)).toContain('1 leading N');
+    expect(noticeOf(padded)).not.toContain('unknown');
+    const result = await runToolContract(ensemblGetSequence, { id, assembly: 'GRCh38' });
+    expect(noticeOf(result)).toBeUndefined();
+    expect(urls()).toHaveLength(3);
+  });
+
+  it('preserves sequence on map failure but propagates cancellation', async () => {
+    const controller = new AbortController();
+    http.route(
+      { match: ASSEMBLY_SPECIES, respond: Response.json(HUMAN_ASSEMBLY) },
+      { match: SEQUENCE_REGION, respond: Response.json(unknownBases) },
+      { match: map, once: true, respond: new Response(null, { status: 503 }) },
+      {
+        match: map,
+        respond: () => {
+          controller.abort();
+          throw controller.signal.reason;
+        },
+      },
+    );
+    const result = await runToolContract(ensemblGetSequence, uncertain);
+    expect(result.structuredContent).toMatchObject({
+      seq: unknownBases.seq,
+      notice: expect.stringContaining('could not be checked'),
+    });
+    expect(textOf(result)).toContain('could not be checked');
+    const ctx = createMockContext({ errors: ensemblGetSequence.errors, signal: controller.signal });
+    await expect(
+      ensemblGetSequence.handler(ensemblGetSequence.input.parse(uncertain), ctx),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(controller.signal.aborted).toBe(true);
   });
 
   it('reads hg19 as GRCh37: the GRCh37 bases, an id naming GRCh37, and the normalization notice', async () => {

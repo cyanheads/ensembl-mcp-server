@@ -287,16 +287,21 @@ export function mitochondrionRecovery(
  * UCSC assembly aliases, which Ensembl does not list, and the coordinate system
  * version each names. Read only for a species that lists that version.
  */
-const UCSC_ASSEMBLIES: ReadonlyMap<string, string> = new Map([
+const UCSC_ASSEMBLIES = [
   ['hg19', 'GRCh37'],
   ['hg38', 'GRCh38'],
+  ['hg18', 'NCBI36'],
+  ['hg17', 'NCBI35'],
   ['mm10', 'GRCm38'],
   ['mm39', 'GRCm39'],
-]);
+  ['mm9', 'NCBIM37'],
+  ['danRer11', 'GRCz11'],
+  ['danRer10', 'GRCz10'],
+  ['danRer7', 'Zv9'],
+] as const;
 
 /** Name resolution and its one chromosome-specific exception, shared by the region inputs. */
-export const ASSEMBLY_NAMES =
-  'Use any assembly Ensembl lists for the species, in any letter case (human: GRCh38, GRCh37, NCBI36, NCBI35, NCBI34; mouse: GRCm39, GRCm38, NCBIM37). When the corresponding assembly is listed, hg19 and hg38 read as GRCh37 and GRCh38, mm10 and mm39 as GRCm38 and GRCm39. A patch suffix (GRCh37.p13) is dropped. Any other name fails as invalid_assembly, as does hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.';
+export const ASSEMBLY_NAMES = `Use any assembly Ensembl lists for the species, in any letter case. UCSC aliases work only when Ensembl lists the corresponding assembly for that species (${UCSC_ASSEMBLIES.map(([alias, version]) => `${alias} for ${version}`).join(', ')}). A patch suffix (GRCh37.p13) is dropped. Any other name fails as invalid_assembly, as does hg19 with the mitochondrion (chrM, M, MT), whose hg19 sequence differs from GRCh37 MT.`;
 
 /**
  * Spellings of the mitochondrion, lowercased. hg19's chrM (NC_001807, 16,571 bp) is not
@@ -339,7 +344,7 @@ export function resolveAssembly(
   let name = listed(requested);
   let notice: string | undefined;
   if (name === undefined) {
-    const ucsc = UCSC_ASSEMBLIES.get(lowerRequested);
+    const ucsc = UCSC_ASSEMBLIES.find(([alias]) => alias.toLowerCase() === lowerRequested)?.[1];
     const unpatched = PATCH_SUFFIX.exec(requested)?.[1];
     const viaUcsc = ucsc === undefined ? undefined : listed(ucsc);
     const viaPatch = unpatched === undefined ? undefined : listed(unpatched);
@@ -352,9 +357,9 @@ export function resolveAssembly(
     }
   }
   if (name === undefined) {
-    const aliases = [...UCSC_ASSEMBLIES]
-      .filter(([, version]) => listed(version) !== undefined)
-      .map(([ucsc, version]) => `${ucsc} for ${version}`);
+    const aliases = UCSC_ASSEMBLIES.filter(([, version]) => listed(version) !== undefined).map(
+      ([ucsc, version]) => `${ucsc} for ${version}`,
+    );
     const choices = accepted.map((v) => (v === names.defaultName ? `${v} (the default)` : v));
     return {
       kind: 'invalid',
@@ -368,7 +373,7 @@ export function resolveAssembly(
   ) {
     return {
       kind: 'invalid',
-      message: `Assembly hg19 cannot be read for ${chromosome}: hg19's chrM (16,571 bp) is a different mitochondrial sequence from GRCh37's MT (16,569 bp, the rCRS), the only mitochondrion Ensembl serves, so hg19 chrM positions name other bases there.`,
+      message: `Assembly hg19 cannot be read for ${chromosome}: hg19's chrM (16,571 bp) is a different mitochondrial sequence from GRCh37's MT (16,569 bp, the rCRS), so hg19 chrM positions name other bases there.`,
     };
   }
   return {

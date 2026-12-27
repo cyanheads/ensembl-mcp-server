@@ -15,7 +15,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensemblPredictVariant } from '@/mcp-server/tools/definitions/predict-variant.tool.js';
 import { initEnsemblService } from '@/services/ensembl/ensembl-service.js';
-import type { VepRecord } from '@/services/ensembl/types.js';
+import type { VepRecord } from '@/services/ensembl/normalize-vep.js';
 import { MOUSE_ASSEMBLY } from '../helpers/mouse-assembly.js';
 import { readMarkdownText } from '../helpers/read-markdown.js';
 
@@ -256,7 +256,9 @@ describe('ensemblPredictVariant', () => {
       new Error('invalid HGVS notation malformed input'),
     );
     const ctx = createMockContext({ errors: ensemblPredictVariant.errors });
-    const input = ensemblPredictVariant.input.parse({ variant: 'BAD_NOTATION' });
+    const input = ensemblPredictVariant.input.parse({
+      variant: 'ENST00000380152.8:c.BAD_NOTATION',
+    });
     await expect(ensemblPredictVariant.handler(input, ctx)).rejects.toMatchObject({
       data: { reason: 'invalid_notation' },
     });
@@ -281,7 +283,7 @@ describe('ensemblPredictVariant', () => {
   });
 
   it('formats VEP result with consequence, impact, SIFT, PolyPhen, and colocated variants', () => {
-    const output = { results: [missenseResult], totalCount: 1 };
+    const output = { querySpecies: 'homo_sapiens', results: [missenseResult], totalCount: 1 };
     const blocks = ensemblPredictVariant.format!(output);
     const text = (blocks[0] as { type: 'text'; text: string }).text;
     expect(text).toContain('missense_variant');
@@ -296,13 +298,17 @@ describe('ensemblPredictVariant', () => {
   });
 
   it('formats empty VEP results gracefully', () => {
-    const blocks = ensemblPredictVariant.format!({ results: [], totalCount: 0 });
+    const blocks = ensemblPredictVariant.format!({
+      querySpecies: 'homo_sapiens',
+      results: [],
+      totalCount: 0,
+    });
     const text = (blocks[0] as { type: 'text'; text: string }).text;
     expect(text).toContain('No VEP results');
   });
 
   it('formats region+allele result', () => {
-    const output = { results: [regionResult], totalCount: 1 };
+    const output = { querySpecies: 'homo_sapiens', results: [regionResult], totalCount: 1 };
     const blocks = ensemblPredictVariant.format!(output);
     const text = (blocks[0] as { type: 'text'; text: string }).text;
     expect(text).toContain('synonymous_variant');
@@ -314,7 +320,11 @@ describe('ensemblPredictVariant', () => {
       transcriptConsequences: [],
       colocatedVariants: [],
     };
-    const blocks = ensemblPredictVariant.format!({ results: [sparseResult], totalCount: 1 });
+    const blocks = ensemblPredictVariant.format!({
+      querySpecies: 'homo_sapiens',
+      results: [sparseResult],
+      totalCount: 1,
+    });
     expect(blocks[0]!.type).toBe('text');
   });
 
@@ -406,6 +416,7 @@ describe('ensemblPredictVariant', () => {
 
     it('renders shown-of-total counts in the text output', () => {
       const output = {
+        querySpecies: 'homo_sapiens',
         results: [
           {
             ...highCardinalityResult,
@@ -457,7 +468,7 @@ describe('ensemblPredictVariant blank identifiers (issue #22)', () => {
   it.each([
     ['variant', { variant: '' }],
     ['variant', { variant: '   ' }],
-    ['species', { variant: 'rs334', species: '' }],
+    ['species', { variant: 'rs334', species: '\t' }],
     ['species', { variant: 'rs334', species: '  ' }],
   ])('rejects a blank %s as invalid_arguments before any request', async (_field, args) => {
     mockPredictVariantHgvs.mockClear();
@@ -516,7 +527,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
 
   /** The GET region URL the service builds for `region` (chr:start:end:strand) and `allele`. */
   const regionUrl = (region: string, allele: string) =>
-    `https://rest.ensembl.org/vep/homo_sapiens/region/${encodeURIComponent(region)}/${encodeURIComponent(allele)}?hgvs=1&canonical=1&mane=1`;
+    `https://rest.ensembl.org/vep/homo_sapiens/region/${encodeURIComponent(region)}/${encodeURIComponent(allele)}?hgvs=1&canonical=1&mane=1&vcf_string=1`;
 
   it.each([
     [
@@ -564,7 +575,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       // A 400 input rejection is answered once, never retried as an outage.
       expect(vepCalls()).toHaveLength(1);
       expect(vepCalls()[0]?.request.url).toBe(
-        `https://rest.ensembl.org/vep/homo_sapiens/region/${encodeURIComponent(variant.split('/')[0]!)}/${variant.split('/')[1]}?hgvs=1&canonical=1&mane=1`,
+        `https://rest.ensembl.org/vep/homo_sapiens/region/${encodeURIComponent(variant.split('/')[0]!)}/${variant.split('/')[1]}?hgvs=1&canonical=1&mane=1&vcf_string=1`,
       );
     },
   );
@@ -1095,7 +1106,7 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
 
   describe('dash-range region spelling, optional strand, and local validation (issue #71)', () => {
     const hgvsUrl = (notation: string) =>
-      `https://rest.ensembl.org/vep/homo_sapiens/hgvs/${encodeURIComponent(notation)}?hgvs=1&canonical=1&mane=1`;
+      `https://rest.ensembl.org/vep/homo_sapiens/hgvs/${encodeURIComponent(notation)}?hgvs=1&canonical=1&mane=1&vcf_string=1`;
 
     it.each([
       ['dash-range forward', '11:5227002-5227002:1/A', '11:5227002:5227002:1', 'A'],
@@ -1265,6 +1276,18 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       const result = await runToolContract(ensemblPredictVariant, { variant });
       expect(result.isError).toBeUndefined();
       expect(http.calls.map((c) => c.request.url)).toEqual([hgvsUrl(variant)]);
+    });
+
+    it('distinguishes region alleles from explicit REF/ALT and SPDI in the input guidance', () => {
+      const { variant, species } = ensemblPredictVariant.input.shape;
+      expect(variant.description).toContain('start <= end + 1');
+      expect(variant.description).toContain('DUP');
+      expect(variant.description).toContain('MtDNA');
+      expect(variant.description).toContain('mitochondrion_genome');
+      expect(variant.description).toContain('chr prefix');
+      expect(variant.description).toContain('REF/ALT and SPDI');
+      expect(species.description).toContain('non-human');
+      expect(ensemblPredictVariant.description).toContain('transcript version');
     });
 
     it('documents both region spellings and default strand across tool, input, and recovery descriptions', () => {
@@ -1611,7 +1634,9 @@ describe('ensemblPredictVariant through EnsemblService (issues #34, #37)', () =>
       const result = await runToolContract(ensemblPredictVariant, { variant });
       expect(result.isError).toBeUndefined();
       expect(http.calls).toHaveLength(1);
-      expect(http.calls[0]?.request.url).toContain('/vep/homo_sapiens/hgvs/');
+      expect(http.calls[0]?.request.url).toContain(
+        variant === 'M' ? '/vep/homo_sapiens/id/M?' : '/vep/homo_sapiens/hgvs/',
+      );
       expect(http.calls.some((c) => ASSEMBLY_INFO.test(c.request.url))).toBe(false);
     });
 
@@ -2866,7 +2891,7 @@ describe('ensemblPredictVariant region+allele on another assembly (issue #100)',
   const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
     (result.content ?? []).map((b) => (b as { text?: string }).text ?? '').join('\n');
   const vepPath = (region: string, allele: string) =>
-    `/vep/homo_sapiens/region/${encodeURIComponent(region)}/${encodeURIComponent(allele)}?hgvs=1&canonical=1&mane=1`;
+    `/vep/homo_sapiens/region/${encodeURIComponent(region)}/${encodeURIComponent(allele)}?hgvs=1&canonical=1&mane=1&vcf_string=1`;
   const HUMAN_ASSEMBLY = {
     default_coord_system_version: 'GRCh38',
     coord_system_versions: ['GRCh38', 'GRCh37', 'NCBI36', 'NCBI35', 'NCBI34'],
@@ -2950,7 +2975,7 @@ describe('ensemblPredictVariant region+allele on another assembly (issue #100)',
       expect(readMarkdownText(textOf(result))).toContain(notice);
       expect(urls().filter((url) => url.startsWith('/map/'))).toHaveLength(maps);
       expect(urls().at(-1)).toBe(
-        `/vep/mus_musculus/region/12%3A${position}%3A${position}%3A1/-?hgvs=1&canonical=1&mane=1`,
+        `/vep/mus_musculus/region/12%3A${position}%3A${position}%3A1/-?hgvs=1&canonical=1&mane=1&vcf_string=1`,
       );
     },
   );
@@ -3185,7 +3210,7 @@ describe('ensemblPredictVariant region+allele on another assembly (issue #100)',
       http.route({ match: VEP, respond: () => Response.json([]) });
       const result = await runToolContract(ensemblPredictVariant, { variant, assembly: 'GRCh37' });
       expect(noticeOf(result)).toContain(
-        'assembly GRCh37 was not used: it applies to region+allele input, and Ensembl reads HGVS (a genomic g. position included) and rsIDs on the default assembly of the species.',
+        'assembly GRCh37 was not used: it applies to region+allele and chromosome REF/ALT input. Ensembl reads HGVS (a genomic g. position included) and variant identifiers on the default assembly of the species.',
       );
       expect(urls()).toHaveLength(1);
       expect(urls()[0]).toContain(path);
@@ -3439,8 +3464,11 @@ describe('ensemblPredictVariant region parser timing (issue #71)', () => {
     [
       'repeated region opener with no slash closer',
       (n: number) => '11:5227002-5227002:1'.repeat(n / 20),
-      false,
+      true,
     ],
+    ['long SPDI deletion length', (n: number) => `NC_000017.11:0:${'1'.repeat(n)}:T`, true],
+    ['line break after ALT', (n: number) => `17:1:A:${'T'.repeat(n)}\ny`, true],
+    ['line breaks in REF', (n: number) => `17:1:${'  \r\n'.repeat(n / 4)}:T`, true],
     ['long colon run before slash', (n: number) => `11${':1'.repeat(n / 2)}/A`, true],
     ['long hyphen run in range', (n: number) => `11:${'1-'.repeat(n / 2)}:1/A`, true],
     [

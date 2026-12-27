@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { retiredIdData, retiredIdMessage, retiredIdOf } from '@/mcp-server/retired-id.js';
+import { parseSymbol } from '@/mcp-server/tools/normalize-punctuation.js';
 import { pageOf, pastEndNotice } from '@/mcp-server/tools/paging.js';
 import { renderHeading } from '@/mcp-server/tools/render-heading.js';
 import { getEnsemblService } from '@/services/ensembl/ensembl-service.js';
@@ -109,14 +110,14 @@ const HomologyEntrySchema = z.object({
 
 export const ensemblGetHomology = tool('ensembl_get_homology', {
   title: 'Get Gene Homologs',
-  description: `Find orthologs and/or paralogs of a gene across species. Returns each homolog's stable ID, species, homology type (ortholog_one2one, ortholog_one2many, or ortholog_many2many; within_species_paralog, other_paralog, or gene_split; and, in polyploid genomes with type=all, homoeolog_one2one, homoeolog_one2many, or homoeolog_many2many), percId and percPos (percent identical and positive positions, over the target protein's length), and taxonomy level. Essential for cross-species research — for example, "what is the mouse equivalent of human TP53?" or "how conserved is BRCA2 across mammals?". Provide either symbol + species or a stable gene ID. Target species can be filtered to a single species or left open to return all available homologs. Paralogues are ranked by percId, highest first (rows without one last; ties keep Ensembl's order), and orthologues keep Ensembl's order, which starts near the source species but is not a relatedness ranking. With type=all, paralogue rows are ranked among themselves and every other row, orthologue or homoeologue, keeps its position. Homologs are returned max_results at a time (default 25); totalCount reports every homolog, and when more follow, nextOffset is the offset for the next page. A target_species outside the comparison Ensembl runs for the source species is answered from Ensembl's pan-taxonomic comparison when that comparison holds both species. Includes targetProteinId when available for ensembl_get_sequence with type="protein". targetSymbol is best-effort: a secondary gene lookup shares ten seconds across the returned rows and the remaining call deadline; missing names never remove homologs.`,
+  description: `Find orthologs and/or paralogs of a gene across species. Returns each homolog's stable ID, species, homology type (ortholog_one2one, ortholog_one2many, or ortholog_many2many; within_species_paralog, other_paralog, or gene_split; and, in polyploid genomes with type=all, homoeolog_one2one, homoeolog_one2many, or homoeolog_many2many), percId and percPos (percent identical and positive positions, over the target protein's length), and taxonomy level. Provide either symbol + species or a stable gene ID. Filter by one or more target names or positive NCBI taxon IDs (including clades), or omit target_species for all available homologs. Rejected targets appear in notice when others succeed. Paralogues are ranked by percId, highest first (rows without one last; ties keep Ensembl's order), and orthologues keep Ensembl's order, which starts near the source species but is not a relatedness ranking. With type=all, paralogue rows are ranked among themselves and every other row, orthologue or homoeologue, keeps its position. Homologs are returned max_results at a time (default 25); totalCount reports every homolog, and when more follow, nextOffset is the offset for the next page. A target_species outside the comparison Ensembl runs for the source species is answered from Ensembl's pan-taxonomic comparison when that comparison holds both species. Includes targetProteinId when available for ensembl_get_sequence with type="protein". targetSymbol is best-effort: a secondary gene lookup shares ten seconds across the returned rows and the remaining call deadline; missing names never remove homologs.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     symbol: z
       .string()
       .optional()
       .describe(
-        'Gene symbol in the source species (e.g. BRCA2, TP53). Species defaults to homo_sapiens; set species for other organisms. An ambiguous symbol matching several genes fails with ambiguous_symbol listing the candidate IDs so you can retry with id. Cannot be combined with id.',
+        'Gene symbol in the source species (e.g. BRCA2, TP53). Pasted dashes, minus signs and curly apostrophes are accepted. Use ASCII otherwise (PPARgamma). Species defaults to homo_sapiens; set species for other organisms. An ambiguous symbol matching several genes fails with ambiguous_symbol listing the candidate IDs so you can retry with id. Cannot be combined with id.',
       ),
     id: z
       .string()
@@ -133,17 +134,19 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
       .min(1)
       .default('homo_sapiens')
       .describe(
-        'Source species (the species the query gene belongs to) in Ensembl internal format. ' +
-          'Default is homo_sapiens. Use ensembl_list_species with nameContains (a genus or common ' +
-          'name, e.g. mouse) to find valid values.',
+        'Source species in Ensembl internal format (default homo_sapiens). On a gene ID miss, a lookup confirming a different species triggers one retry there. Use ensembl_list_species with nameContains to find valid names.',
       ),
     target_species: z
-      .string()
+      .union([
+        z.string().describe('A species name, alias or positive NCBI taxon ID.'),
+        z
+          .array(z.string().describe('A target name, alias or positive NCBI taxon ID.'))
+          .max(100)
+          .describe('Targets to compare together.'),
+      ])
       .optional()
       .describe(
-        'Filter to homologs in a single target species (e.g. mus_musculus for mouse). ' +
-          'Omit to return homologs across all available species. ' +
-          'Use ensembl_list_species with nameContains (a genus or common name) to find valid values.',
+        'One string or up to 100 strings. Use Ensembl names, unambiguous aliases or positive decimal NCBI taxon IDs (e.g. ["Mouse", "10116", "danio_rerio"] or "40674" for mammals). Clades stay within the source comparison. Blanks and duplicates are ignored. Omit or send an empty selection for all targets.',
       ),
     type: z
       .enum(HOMOLOGY_TYPES)
@@ -201,7 +204,7 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
       .string()
       .optional()
       .describe(
-        "Guidance when the homologs come from Ensembl's pan-taxonomic comparison, no homologs are found, the offset is past the end, more homologs follow this page, or symbol enrichment is incomplete.",
+        'Source species corrections, pan-taxonomic comparisons, rejected targets, compared species with no hits, incomplete species or symbol lookups, and paging guidance.',
       ),
     truncated: z
       .boolean()
@@ -227,11 +230,9 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
     {
       reason: 'invalid_species',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The species or target_species string was not recognized by Ensembl.',
+      when: 'Ensembl did not recognize the source species or no valid target_species remained.',
       recovery:
-        'Find the internal names for species and target_species with ensembl_list_species, setting ' +
-        'nameContains to a genus or common name (e.g. mouse) and division for non-vertebrates. ' +
-        'Names are lowercase_underscore (mus_musculus, not Mouse).',
+        'Find internal names with ensembl_list_species, setting nameContains to a genus or common name and division for non-vertebrates. For target_species you can also pass a positive NCBI taxon ID as a string.',
     },
     {
       reason: 'ambiguous_symbol',
@@ -265,7 +266,15 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
   ],
 
   async handler(input, ctx) {
-    const targetSpecies = input.target_species?.trim() || undefined;
+    const targets = [
+      ...new Set(
+        [input.target_species ?? []]
+          .flat()
+          .map((value) => value.trim())
+          .filter(Boolean),
+      ),
+    ];
+    const targetSpecies = targets.length > 1 ? targets : targets[0];
     ctx.log.info('Getting homologs', {
       symbol: input.symbol,
       id: input.id,
@@ -290,14 +299,17 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
     const idTrimmed = input.id?.trim();
     const symbolTrimmed = input.symbol?.trim();
     let queryId: string;
+    let querySpecies = input.species;
     let homologs: HomologyEntry[];
-    let comparison: HomologyResult['comparison'];
+    let details: HomologyResult;
 
     /** Ensembl quotes the one name it rejected, source or target species. */
     const failOnUnknownSpecies = (msg: string) => {
       if (!UNKNOWN_SPECIES.test(msg)) return;
       const [field, name] =
-        targetSpecies && !msg.includes(`'${input.species}'`) && msg.includes(`'${targetSpecies}'`)
+        typeof targetSpecies === 'string' &&
+        !msg.includes(`'${input.species}'`) &&
+        msg.includes(`'${targetSpecies}'`)
           ? ['target_species', targetSpecies]
           : ['species', input.species];
       throw ctx.fail('invalid_species', `${field} "${name}" not recognized by Ensembl.`);
@@ -323,13 +335,19 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
           }
           throw err;
         });
-      ({ homologs, comparison } = result);
+      details = result;
+      homologs = result.homologs;
+      querySpecies = result.correctedSpecies ?? input.species;
       // The unversioned stable ID Ensembl answered for; the submitted ID only if it named none.
       queryId = result.resolvedQueryId ?? idTrimmed;
     } else {
       const submittedSymbol = symbolTrimmed ?? '';
+      const parsed = parseSymbol(submittedSymbol);
+      if ('error' in parsed) {
+        throw ctx.fail('not_found', parsed.error, { recovery: { hint: parsed.recovery } });
+      }
       const result = await service
-        .getHomologyBySymbol(submittedSymbol, input.species, input.type, targetSpecies, ctx)
+        .getHomologyBySymbol(parsed.symbol, input.species, input.type, targetSpecies, ctx)
         .catch((err: unknown) => {
           if (err instanceof McpError && err.data?.reason) throw err;
           const msg = err instanceof Error ? err.message : String(err);
@@ -343,7 +361,8 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
           }
           throw err;
         });
-      ({ homologs, comparison } = result);
+      details = result;
+      homologs = result.homologs;
       // Surface the resolved Ensembl stable gene ID rather than echoing the symbol (#6);
       // fall back to the submitted symbol only when the response carried no data entry.
       queryId = result.resolvedQueryId ?? submittedSymbol;
@@ -364,17 +383,33 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
     });
     const missingNames = enriched.filter((h) => !h.targetSymbol).length;
     const fragments: string[] = [];
-
-    if (comparison === 'pan_homology') {
+    if (querySpecies !== input.species)
       fragments.push(
-        `${targetSpecies} is outside the homology comparison Ensembl runs for ${input.species}, so this answer comes from Ensembl's pan-taxonomic comparison (pan_homology), whose taxonomyLevel can name a broader clade than the two species' last common ancestor.`,
+        `Ensembl identifies ${queryId} in ${querySpecies}, so this query used ${querySpecies} instead of ${input.species}.`,
       );
+
+    if (details.targetNotices) fragments.push(...details.targetNotices);
+    if (details.panTargets) {
+      fragments.push(
+        `Ensembl used its pan-taxonomic comparison (pan_homology) for ${details.panTargets.join(', ')}. taxonomyLevel can name a broader clade than the two species' last common ancestor.`,
+      );
+    } else if (details.comparison === 'pan_homology') {
+      fragments.push(
+        `${targetSpecies} is outside the homology comparison Ensembl runs for ${querySpecies}, so this answer comes from Ensembl's pan-taxonomic comparison (pan_homology), whose taxonomyLevel can name a broader clade than the two species' last common ancestor.`,
+      );
+    }
+    if (details.comparedSpecies && homologs.every((h) => h.targetSpecies)) {
+      const hits = new Set(homologs.map((h) => h.targetSpecies?.toLowerCase()));
+      const missing = details.comparedSpecies.filter((name) => !hits.has(name.toLowerCase()));
+      if (missing.length) fragments.push(`Compared species with no hits: ${missing.join(', ')}.`);
     }
     if (totalCount === 0) {
       fragments.push(
-        targetSpecies
-          ? `No ${input.type} found for "${queryId}" in ${input.species} targeting ${targetSpecies}. Try type=all or remove the target_species filter.`
-          : `No ${input.type} found for "${queryId}" in ${input.species}. Try type=all.`,
+        Array.isArray(targetSpecies)
+          ? `No ${input.type} returned for "${queryId}" in ${querySpecies} among the compared targets. Try type=all or remove the target_species filter.`
+          : targetSpecies
+            ? `No ${input.type} found for "${queryId}" in ${querySpecies} targeting ${targetSpecies}. Try type=all or remove the target_species filter.`
+            : `No ${input.type} found for "${queryId}" in ${querySpecies}. Try type=all.`,
       );
     } else if (input.offset >= totalCount) {
       fragments.push(pastEndNotice('homologs', input.offset, totalCount));
@@ -403,7 +438,7 @@ export const ensemblGetHomology = tool('ensembl_get_homology', {
       totalCount,
       ...(nextOffset !== undefined && { nextOffset }),
       queryId,
-      querySpecies: input.species,
+      querySpecies,
       queryType: input.type,
     };
   },

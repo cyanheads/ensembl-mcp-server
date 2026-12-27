@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/ensembl-mcp-server",
-  "description": "Look up genes, sequences, variants, homologs, and cross-database xrefs from Ensembl REST.",
+  "description": "Ensembl genes, sequences, homologs, phenotypes, xrefs, coordinate maps and variant consequences.",
   "repository": {
     "url": "https://github.com/cyanheads/ensembl-mcp-server",
     "source": "github"
@@ -30,7 +30,7 @@
         },
         {
           "name": "ENSEMBL_CLAMP_LIMITS",
-          "description": "Clamp an ensembl_query_region or ensembl_get_xrefs max_results above 5,000 to 5,000 with a notice. Set false to advertise 5,000 as the schema maximum and reject larger values.",
+          "description": "Limit max_results to 5,000 with a notice for ensembl_query_region, ensembl_get_xrefs and ensembl_get_phenotypes. Set false to advertise 5,000 as the schema maximum and reject larger values.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"
@@ -69,7 +69,7 @@
         },
         {
           "name": "ENSEMBL_CLAMP_LIMITS",
-          "description": "Clamp an ensembl_query_region or ensembl_get_xrefs max_results above 5,000 to 5,000 with a notice. Set false to advertise 5,000 as the schema maximum and reject larger values.",
+          "description": "Limit max_results to 5,000 with a notice for ensembl_query_region, ensembl_get_xrefs and ensembl_get_phenotypes. Set false to advertise 5,000 as the schema maximum and reject larger values.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"
