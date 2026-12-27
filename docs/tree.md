@@ -1,6 +1,6 @@
 # ensembl-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 15:51:16
+Generated on: 2026-12-27 16:20:06
 
 ```text
 ensembl-mcp-server/
@@ -31,6 +31,7 @@ ensembl-mcp-server/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
+│   ├── 0.8.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

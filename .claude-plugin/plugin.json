@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "ensembl-mcp-server",
-  "version": "0.7.6",
+  "version": "0.8.0",
   "description": "Look up genes, sequences, homologs, phenotypes and cross-references, map coordinates and predict variant consequences with Ensembl REST. Stdio or Streamable HTTP.",
   "author": {
     "name": "cyanheads",

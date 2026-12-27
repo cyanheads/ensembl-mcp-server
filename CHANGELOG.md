@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-27
+
+Map coordinates between assemblies, look up phenotype associations and inspect regulatory and motif consequences from VEP.
+
 ## [0.7.6](changelog/0.7.x/0.7.6.md) — 2026-12-20
 
 Region tools accept UCSC mouse assemblies and retry failed Ensembl checks.

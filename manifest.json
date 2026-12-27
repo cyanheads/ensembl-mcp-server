@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "ensembl-mcp-server",
-  "version": "0.7.6",
+  "version": "0.8.0",
   "description": "Ensembl genes, sequences, homologs, phenotypes, xrefs, coordinate maps and variant consequences.",
   "author": { "name": "cyanheads" },
   "repository": {
